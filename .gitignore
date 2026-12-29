@@ -1,0 +1,27 @@
+# Local tools, design drafts and portable project records
+/.tools/
+/dist/
+/design-demos/
+/data/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.idea/
+.vscode/
+.env
+.env.*
+
+# Build outputs, credentials and local logs
+*.exe
+*.apk
+*.idsig
+*.log
+*.p12
+*.pass
+*.keystore
+*.jks
+*.pem
+*.key
+*.pfx
+*.zip

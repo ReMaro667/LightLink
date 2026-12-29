@@ -1,0 +1,598 @@
+"""One paired phone, multiple explicitly shared projects. No cloud relay."""
+import datetime as dt
+import hashlib
+import hmac
+import ipaddress
+import json
+import logging
+import os
+import queue
+import secrets
+import socket
+import sqlite3
+import ssl
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+from contextlib import ExitStack, contextmanager, closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from reportlab.graphics.barcode.qr import QrCodeWidget
+from sync_probe import Server, messages
+
+log = logging.getLogger("lightlink")
+
+
+class Problem(Exception):
+    def __init__(self, status, text):
+        self.status, self.text = status, text
+
+
+class Reader:
+    """One lazy, serial stdio connection for read-only calls across all projects."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.stack = ExitStack()
+        self.server = None
+        self.closed = False
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            self.stack.close()
+
+    def query(self, method, **params):
+        with self.lock:
+            if self.closed:
+                raise RuntimeError("读取服务已关闭")
+            if self.server is None or self.server.p.poll() is not None:
+                self.stack.close()
+                with ExitStack() as stack:
+                    self.server = Server(stack)
+                    self.stack = stack.pop_all()
+            try:
+                return self.server.call(method, **params)
+            except (OSError, queue.Empty):
+                self.server = None
+                self.stack.close()
+                raise
+
+
+class TurnPreview:
+    """Ephemeral text for a phone-initiated turn. The final transcript stays authoritative."""
+    def __init__(self, tid, turn_id, history, prompt):
+        self.tid, self.turn_id = tid, turn_id
+        self.base = history[-99:] + [("userMessage", prompt)]
+        self.parts = {}
+
+    def receive(self, event):
+        params = event.get("params") or {}
+        if params.get("threadId") != self.tid or params.get("turnId") != self.turn_id:
+            return
+        method = event.get("method")
+        if method == "item/agentMessage/delta":
+            key, delta = params.get("itemId"), params.get("delta")
+            if isinstance(key,str) and isinstance(delta,str):
+                self.parts.setdefault(key,[]).append(delta)
+        elif method == "item/completed":
+            item = params.get("item") or {}
+            if (item.get("type") == "agentMessage" and isinstance(item.get("id"),str)
+                    and isinstance(item.get("text"),str)):
+                self.parts[item["id"]] = [item["text"]]
+
+    def items(self):
+        return (self.base + [("agentMessage","".join(parts)) for parts in self.parts.values()])[-100:]
+
+
+class Bridge:
+    def __init__(self, root, reader=None):
+        self.root = Path(root).resolve()
+        self.lock = threading.Lock()
+        self.busy = None
+        self.preview = None
+        self.errors = {}
+        self.owns_reader = reader is None
+        self.reader = reader or Reader()
+
+    def close(self):
+        if self.owns_reader:
+            self.reader.close()
+
+    def query(self, method, **params):
+        return self.reader.query(method, **params)
+
+    def history(self, tid):
+        try:
+            if str(uuid.UUID(tid)) != tid:
+                raise ValueError()
+        except (ValueError, AttributeError, TypeError):
+            raise Problem(400, "无效会话")
+        t = self.query("thread/read", threadId=tid, includeTurns=True)["thread"]
+        if not t.get("cwd") or Path(t["cwd"]).resolve() != self.root:
+            raise Problem(403, "会话不属于当前项目")
+        return t
+
+    def list_threads(self):
+        rows = self.query("thread/list", cwd=str(self.root), limit=50)["data"]
+        return {"project": self.root.name, "threads": [
+            {"id": t["id"], "title": (t.get("name") or t.get("preview") or "新对话")[:100],
+             "preview": (t.get("preview") or "")[:140],
+             "updated": t["updatedAt"], "busy": self.busy == t["id"]}
+            for t in rows if t.get("cwd") and Path(t["cwd"]).resolve() == self.root
+        ]}
+
+    def read(self, tid):
+        if not isinstance(tid,str):
+            raise Problem(400, "无效会话")
+        with self.lock:
+            pending = self.busy == tid
+            error = self.errors.get(tid, "")
+            items = self.preview.items() if pending and self.preview else None
+        if items is None:
+            items = messages(self.history(tid))
+        return {"messages": [{"role": "me" if role == "userMessage" else "codex", "text": body}
+                             for role, body in items[-100:]], "busy": pending, "error": error}
+
+    def start(self, tid, prompt):
+        if not isinstance(prompt, str) or not 0 < len(prompt.strip()) <= 8000:
+            raise Problem(400, "请输入 1 到 8000 字")
+        history = messages(self.history(tid)) if tid is not None else []
+        with self.lock:
+            if self.busy:
+                raise Problem(409, "上一条请求仍在执行，请稍后再试")
+            stack = ExitStack()
+            try:
+                writer = Server(stack, startup_options=("-c", "thread_unload_delay_secs=0"))
+                opts = dict(cwd=str(self.root), sandbox="read-only", approvalPolicy="never")
+                if tid:
+                    try:
+                        writer.call("thread/resume", threadId=tid, **opts)
+                    except RuntimeError as exc:
+                        if "active writer" in str(exc):
+                            raise Problem(409, "会话仍被桌面或其他客户端占用。请先释放会话，再重试。")
+                        raise
+                else:
+                    tid = writer.call("thread/start", **opts)["thread"]["id"]
+                turn = writer.call("turn/start", threadId=tid,
+                                   input=[dict(type="text", text=prompt)])["turn"]
+                self.errors.pop(tid, None)
+                self.busy = tid
+                self.preview = TurnPreview(tid, turn["id"], history, prompt)
+                log.info("已发送消息，等待 Codex 回复")
+                threading.Thread(target=self.finish, args=(stack, writer, tid, turn["id"]),
+                                 daemon=True).start()
+                return {"id": tid}
+            except Exception:
+                self.busy = None
+                self.preview = None
+                stack.close()
+                raise
+
+    def finish(self, stack, writer, tid, turn_id):
+        error = ""
+        try:
+            deadline = time.monotonic()+1800
+            while True:
+                event = writer.recv(deadline)
+                params = event.get("params") or {}
+                turn = params.get("turn") or {}
+                if (event.get("method") == "turn/completed" and turn.get("id") == turn_id
+                        and params.get("threadId",tid) == tid):
+                    if turn.get("status") != "completed":
+                        error = "本轮未完成，请在电脑上查看详情"
+                    break
+                if event.get("method") in ("item/agentMessage/delta","item/completed"):
+                    with self.lock:
+                        self.preview.receive(event)
+            writer.call("thread/unsubscribe", threadId=tid)
+        except (queue.Empty, RuntimeError, OSError):
+            error = "等待结果超时或后台断开，请检查会话记录"
+        finally:
+            stack.close()
+            with self.lock:
+                self.busy = None
+                self.preview = None
+                if error:
+                    self.errors[tid] = error
+            if error:
+                log.warning(error)
+            else:
+                log.info("Codex 已完成回复，已释放会话")
+
+
+def tls_context(ip):
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "Local Codex")])
+    now = dt.datetime.now(dt.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+            .serial_number(x509.random_serial_number()).public_key(key.public_key())
+            .not_valid_before(now-dt.timedelta(minutes=5)).not_valid_after(now+dt.timedelta(days=30))
+            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ip)]), critical=False)
+            .sign(key, hashes.SHA256()))
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d)/"local.pem"
+        path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                            serialization.NoEncryption())+cert.public_bytes(serialization.Encoding.PEM))
+        ctx.load_cert_chain(path)
+    return ctx, cert
+
+
+def codex_name(root):
+    """Use a desktop project label if available. Never open a writable settings DB."""
+    home = Path(os.environ.get("CODEX_HOME") or Path.home()/".codex")
+    db = home/".codex-global-state.sqlite"
+    sources = []
+    if db.is_file():
+        try:
+            with closing(sqlite3.connect(db.resolve().as_uri()+"?mode=ro", uri=True, timeout=0.2)) as conn:
+                sources = [json.loads(row[0]) for row in conn.execute(
+                    "SELECT value FROM settings WHERE key=?", ("local-projects",))]
+        except (sqlite3.Error, ValueError, TypeError, OSError):
+            pass
+    if not sources:
+        try:
+            sources.append(json.loads((home/".codex-global-state.json").read_text("utf-8")).get("local-projects"))
+        except (OSError, ValueError, AttributeError):
+            pass
+    for entry in sources:
+        if not isinstance(entry, dict):
+            continue
+        for record in entry.values():
+            if not isinstance(record, dict):
+                continue
+            name, paths = record.get("name"), record.get("rootPaths")
+            if isinstance(name, str) and name.strip() and isinstance(paths, list):
+                if any(isinstance(p, str) and Path(p) == root for p in paths):
+                    return name.strip()
+    return root.name or root.drive
+
+
+class Projects:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.items = {}
+        self.names = {}
+        self.active = {}
+        self.hidden = set()
+        self.reader = Reader()
+
+    def add(self, path, bridge=None, *, visible=True):
+        root = Path(path).resolve(strict=True)
+        if not root.is_dir():
+            raise Problem(400, "项目文件夹不存在")
+        label = codex_name(root)
+        with self.lock:
+            for key, existing in self.items.items():
+                if existing.root == root:
+                    return key
+            key = secrets.token_hex(10)
+            self.items[key] = bridge or Bridge(root, self.reader)
+            self.names[key] = label
+            self.active[key] = 0
+            if not visible:
+                self.hidden.add(key)
+            return key
+
+    def describe(self, *, local=False):
+        with self.lock:
+            return [{"id": k, "name": self.names[k],
+                     **({"path":str(b.root), "visible":k not in self.hidden} if local else {}),
+                     "busy": bool(b.busy)} for k, b in self.items.items() if local or k not in self.hidden]
+
+    def set_visible(self, key, visible):
+        with self.lock:
+            if key not in self.items:
+                raise Problem(404, "项目已移除")
+            if visible:
+                self.hidden.discard(key)
+            else:
+                self.hidden.add(key)
+
+    def remove(self, key):
+        with self.lock:
+            if key not in self.items:
+                raise Problem(404, "项目已移除")
+            if self.items[key].busy or self.active[key]:
+                raise Problem(409, "该项目正在处理请求，请稍后再移除")
+            bridge = self.items.pop(key)
+            del self.names[key]
+            del self.active[key]
+            self.hidden.discard(key)
+        bridge.close()
+
+    @contextmanager
+    def access(self, key):
+        with self.lock:
+            if not isinstance(key, str) or key not in self.items or key in self.hidden:
+                raise Problem(403, "请先选择已共享的项目")
+            bridge = self.items[key]
+            self.active[key] += 1
+        try:
+            if not bridge.root.is_dir() or bridge.root.resolve() != bridge.root:
+                raise Problem(409, "项目目录已更改，请在电脑端重新选择")
+            yield bridge
+        finally:
+            with self.lock:
+                self.active[key] -= 1
+
+    def close(self):
+        self.reader.close()
+        for bridge in self.items.values():
+            bridge.close()
+
+    def inbox(self, keys):
+        if not isinstance(keys, list) or not keys or not all(isinstance(k, str) for k in keys):
+            raise Problem(400, "请选择需要同步的项目")
+        keys = list(dict.fromkeys(keys))
+        rows = []
+        failed = 0
+        for key in keys:
+            try:
+                with self.access(key) as project:
+                    entries = project.list_threads()["threads"]
+                rows.extend(dict(row, projectId=key) for row in entries)
+            except Problem:
+                if len(keys) == 1:
+                    raise
+                failed += 1
+            except (OSError, RuntimeError, queue.Empty, KeyError, ValueError, TypeError):
+                failed += 1
+        # A project may have been switched off while a slower one was loading.
+        with self.lock:
+            rows = [r for r in rows if r["projectId"] in self.items and r["projectId"] not in self.hidden]
+        rows.sort(key=lambda row: row["updated"], reverse=True)
+        return {"threads": rows, "failed": failed}
+
+
+def snapshot(result, known):
+    """A version identifies the full payload including reply status and transient errors."""
+    raw = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode()
+    version = hashlib.sha256(raw).hexdigest()
+    if known == version:
+        return {"unchanged": True, "version": version}
+    return dict(result, version=version)
+
+
+def chat_snapshot(result, data):
+    if "version" not in data:
+        return result
+    response = snapshot(result, data["version"])
+    rows = response.get("messages")
+    if "prefix" in data and rows and len(rows)>1:
+        # Reuse all but the last message only when their exact contents still match.
+        raw = json.dumps(rows[:-1],ensure_ascii=False,separators=(",",":")).encode()
+        prefix = hashlib.sha256(raw).hexdigest()
+        response["prefix"] = prefix
+        if data["prefix"] == prefix:
+            response["lastMessage"] = response.pop("messages")[-1]
+    return response
+
+
+class Receipts:
+    """Bounded, per-pairing send outcomes. Never keep prompt text here."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.entries = {}
+
+    @staticmethod
+    def validate(request_id):
+        try:
+            valid = isinstance(request_id, str) and str(uuid.UUID(request_id)) == request_id
+        except ValueError:
+            valid = False
+        if not valid:
+            raise Problem(400, "无效的消息编号")
+
+    def lookup(self, key, request_id):
+        self.validate(request_id)
+        with self.lock:
+            saved = self.entries.get(request_id)
+            if not saved or saved[0] != key:
+                return {"state": "unknown"}
+            return dict(saved[2])
+
+    def send(self, key, project, data):
+        request_id = data["requestId"]
+        self.validate(request_id)
+        tid, text = data.get("id"), data.get("text")
+        signature = hashlib.sha256(json.dumps([tid, text], ensure_ascii=False).encode()).digest()
+        with self.lock:
+            saved = self.entries.get(request_id)
+            if saved:
+                if saved[:2] != (key, signature):
+                    raise Problem(409, "消息编号与原请求不匹配")
+                if saved[2]["state"] == "sent":
+                    return {"id": saved[2]["id"]}
+                raise Problem(409, "此消息已提交，请先检查发送结果")
+            if len(self.entries) >= 128:
+                oldest = next((k for k,v in self.entries.items() if v[2]["state"] != "pending"), None)
+                if oldest is None:
+                    raise Problem(409, "正在处理其他请求，请稍候")
+                del self.entries[oldest]
+            self.entries[request_id] = (key, signature, {"state":"pending"})
+        # Other API calls (including heartbeat) must not wait for Codex to start.
+        receipt = {"state":"unknown"}
+        try:
+            result = project.start(tid, text)
+            receipt = {"state":"sent", "id":result["id"]}
+            return result
+        except Problem:
+            receipt = {"state":"rejected"}
+            raise
+        finally:
+            with self.lock:
+                self.entries[request_id] = (key, signature, receipt)
+
+
+class SecureHost(ThreadingHTTPServer):
+    def __init__(self, ip, port, bridge):
+        self.context, self.cert = tls_context(ip)
+        self.projects = bridge if isinstance(bridge, Projects) else Projects()
+        if isinstance(bridge, Bridge):
+            self.projects.add(bridge.root, bridge)
+        self.guard = threading.Lock()
+        self.device = socket.gethostname()
+        super().__init__((str(ip), port), Api)
+        self.renew()
+
+    def renew(self):
+        with self.guard:
+            self.code = secrets.token_urlsafe(24)
+            self.expiry = time.monotonic()+300
+            self.token = None
+            self.receipts = Receipts()
+            self.last_seen = None
+            self.background = False
+            self.default = None
+            self.payload = "|".join(["LC1", self.server_address[0], str(self.server_port),
+                            self.cert.fingerprint(hashes.SHA256()).hex(), self.code])
+            self.qr = pairing_matrix(self.payload)
+
+    def dashboard_state(self):
+        with self.guard:
+            now = time.monotonic()
+            paired = self.token is not None
+            age = None if self.last_seen is None else int(now-self.last_seen)
+            remaining = max(0, int(self.expiry-now))
+            presence = ("waiting" if not paired else "idle" if age >= 60 and self.background
+                        else "background" if self.background else "idle" if age >= 14 else "online")
+            return {"device": self.device, "projects": self.projects.describe(local=True),
+                    "paired": paired, "age": age, "remaining": remaining, "presence":presence,
+                    "qr": self.qr if remaining and not paired else None}
+
+    def get_request(self):
+        sock, addr = super().get_request()
+        sock.settimeout(12)
+        return self.context.wrap_socket(sock, server_side=True, do_handshake_on_connect=False), addr
+
+    def handle_error(self, request, client_address):
+        log.warning("请求中断，等待手机重新连接")
+
+    def validate_read(self, pairing, key=None):
+        # Authorization can change during a slow Codex request.
+        with self.guard:
+            if pairing is not self.receipts:
+                raise Problem(401, "请重新配对")
+            if key is not None:
+                with self.projects.lock:
+                    if key in self.projects.hidden or key not in self.projects.items:
+                        raise Problem(403, "该项目已停止共享")
+
+    def dispatch(self, route, auth, data):
+        with self.guard:
+            if route == "/pair":
+                if (self.token or time.monotonic() > self.expiry
+                        or not hmac.compare_digest(auth, "Bearer "+self.code)):
+                    raise Problem(401, "二维码已过期或已使用，请在电脑端刷新配对码")
+                self.token = secrets.token_urlsafe(32)
+                # Old clients can only address a single fixed project. Never reassign it.
+                rows = self.projects.describe()
+                self.default = rows[0]["id"] if len(rows) == 1 else None
+                self.last_seen = time.monotonic()
+                return {"token": self.token}
+            if not self.token or not hmac.compare_digest(auth, "Bearer "+self.token):
+                raise Problem(401, "请重新配对")
+            self.last_seen = time.monotonic()
+            if route == "/status":
+                self.background = data.get("background") is True
+            key = data.get("projectId", self.default)
+            receipts = self.receipts
+        if route == "/status":
+            projects = self.projects.describe()
+            result = {"device": self.device, "projects": projects, "syncVersion": 1}
+            if "requestId" in data and any(row["id"] == key for row in projects):
+                result["receipt"] = receipts.lookup(key, data["requestId"])
+            return result
+        if route == "/inbox":
+            result = self.projects.inbox(data.get("projectIds"))
+            self.validate_read(receipts)
+            return snapshot(result, data.get("version"))
+        if route not in ("/list","/read","/send"):
+            raise Problem(404, "无效请求")
+        with self.projects.access(key) as project:
+            if route == "/list":
+                result = project.list_threads()
+                self.validate_read(receipts,key)
+                result["project"] = self.projects.names[key]
+                return result
+            if route == "/read":
+                result = project.read(data.get("id"))
+                self.validate_read(receipts,key)
+                return chat_snapshot(result, data)
+            if "requestId" in data:
+                return receipts.send(key, project, data)
+            return project.start(data.get("id"), data.get("text"))
+
+
+class Api(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+            if not 0 < n <= 65536:
+                raise Problem(400, "请求长度无效")
+            data = json.loads(self.rfile.read(n))
+            if not isinstance(data, dict):
+                raise Problem(400, "请求无效")
+            result = self.server.dispatch(self.path, self.headers.get("Authorization", ""), data)
+            status = 200
+        except Problem as exc:
+            if exc.status == 409:
+                log.warning(exc.text)
+            status, result = exc.status, {"error": exc.text}
+        except (TypeError, ValueError):
+            status, result = 400, {"error": "请求无效"}
+        except Exception as exc:
+            log.error("Codex 请求失败 · %s", type(exc).__name__)
+            status, result = 502, {"error": "Codex 连接异常，请检查电脑端和登录状态"}
+        raw = json.dumps(result, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+def pairing_matrix(payload):
+    qr = QrCodeWidget(payload).qr
+    qr.make()
+    size = qr.getModuleCount()
+    return tuple(bytes(0 if qr.isDark(x,y) else 255 for x in range(size)) for y in range(size))
+
+
+PRIVATE = tuple(ipaddress.ip_network(net) for net in ("10.0.0.0/8","192.168.0.0/16","172.16.0.0/12"))
+
+
+def lan_ip():
+    # A VPN may own the default route. Prefer an active physical adapter with a gateway.
+    command = """
+    $active = (Get-NetAdapter -Physical | Where-Object Status -eq Up).ifIndex
+    Get-NetIPConfiguration | Where-Object {
+        $_.InterfaceIndex -in $active -and $_.IPv4DefaultGateway
+    } | ForEach-Object { $_.IPv4Address.IPAddress }
+    """
+    try:
+        result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+                                capture_output=True, timeout=12, creationflags=subprocess.CREATE_NO_WINDOW)
+        for address in result.stdout.decode("ascii", errors="ignore").splitlines():
+            candidate = ipaddress.IPv4Address(address.strip())
+            if any(candidate in net for net in PRIVATE):
+                return candidate
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        pass
+    for address in socket.gethostbyname_ex(socket.gethostname())[2]:
+        candidate = ipaddress.IPv4Address(address)
+        if any(candidate in net for net in PRIVATE):
+            return candidate
+    return None

@@ -1,0 +1,147 @@
+"""Windows-side project management. No browser or management listener."""
+import json
+import logging
+import os
+import sys
+import tempfile
+from pathlib import Path
+from bridge import Problem
+
+log = logging.getLogger("lightlink")
+
+
+def project_file():
+    # One-file builds extract __file__ into a temporary directory.
+    launch = sys.executable if getattr(sys, "frozen", False) else __file__
+    return Path(launch).resolve().parent / "data" / "projects.json"
+
+
+def paths(values):
+    if not isinstance(values, list):
+        return []
+    return list(dict.fromkeys(p for p in values if isinstance(p, str)
+                              and "\x00" not in p and Path(p).is_absolute()))
+
+
+class Dashboard:
+    def __init__(self, host, *, history=None, initial=()):
+        self.host = host
+        self.history = history or project_file()
+        self.recent = []
+        self.unavailable = {}
+        self.warning = ""
+        saved = {}
+        source = self.history
+        if history is None and not source.exists() and os.getenv("LOCALAPPDATA"):
+            legacy = Path(os.environ["LOCALAPPDATA"])/"LightLink"/"projects.json"
+            if legacy.is_file():
+                source = legacy
+        try:
+            data = json.loads(source.read_text("utf-8-sig"))
+            # Older releases remembered even removed folders. Never share that list automatically.
+            if isinstance(data, list):
+                saved = {"recent": data}
+            elif isinstance(data, dict) and source == self.history:
+                saved = data
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            log.warning("无法读取项目记录，请检查 %s",source)
+        self.recent = paths(saved.get("recent"))[:12]
+        if initial:
+            # Explicit arguments replace the selection, rather than expanding it.
+            for path in initial:
+                self.host.projects.add(path)
+        else:
+            shared = paths(saved.get("shared"))
+            hidden = paths(saved.get("hidden"))
+            order = paths(saved.get("order"))
+            known = set(shared + hidden)
+            for path in dict.fromkeys(order + shared + hidden):
+                if path not in known:
+                    continue
+                try:
+                    self.host.projects.add(path, visible=path not in hidden)
+                except (OSError, ValueError, RuntimeError, Problem):
+                    self.unavailable[path] = path not in hidden
+                    log.warning("项目目录暂不可用，已跳过 · %s",path)
+        count = len(self.host.projects.describe())
+        if count:
+            log.info("已载入 %d 个共享项目",count)
+        if initial or (source != self.history and self.recent):
+            self.save()
+
+    def save(self):
+        projects = self.host.projects.describe(local=True)
+        # A temporarily disconnected drive must not be forgotten when another row changes.
+        projects.extend({"path":p,"visible":visible} for p,visible in self.unavailable.items())
+        content = json.dumps({"shared": [p["path"] for p in projects if p["visible"]],
+                              "hidden": [p["path"] for p in projects if not p["visible"]],
+                              "order": [p["path"] for p in projects],
+                              "recent": self.recent}, ensure_ascii=False, indent=2)
+        tmp = None
+        try:
+            self.history.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False,
+                                             dir=self.history.parent, prefix="projects-") as f:
+                tmp = Path(f.name)
+                f.write(content)
+            tmp.replace(self.history)
+            self.warning = ""
+        except OSError:
+            self.warning = "项目变化仅本次有效。请将轻连放在可写目录中，重启前核对共享列表。"
+            log.warning("%s · %s",self.warning,self.history)
+            if tmp:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def state(self):
+        result = self.host.dashboard_state()
+        shared = {p["path"] for p in result["projects"]}
+        result["unavailable"] = list(self.unavailable)
+        result["recent"] = [p for p in self.recent if p not in shared and p not in self.unavailable]
+        return result
+
+    def add(self, path):
+        value = str(Path(path).resolve(strict=True))
+        key = self.host.projects.add(value)
+        self.host.projects.set_visible(key, True)
+        self.unavailable.pop(value,None)
+        self.recent = [value] + [p for p in self.recent if p != value][:11]
+        self.save()
+        log.info("已共享项目 · %s", Path(value).name)
+
+    def retry(self,path):
+        if path not in self.unavailable:
+            return
+        if Path(path).resolve(strict=True) != Path(path):
+            raise Problem(409,"文件夹位置已变化，请移除记录后重新选择。")
+        self.host.projects.add(path,visible=self.unavailable[path])
+        del self.unavailable[path]
+        self.save()
+        log.info("已恢复项目 · %s",Path(path).name)
+
+    def forget_unavailable(self,path):
+        self.unavailable.pop(path,None)
+        self.recent = [p for p in self.recent if p != path]
+        self.save()
+        log.info("已移除不可用项目的记录")
+
+    def set_visible(self, key, visible):
+        self.host.projects.set_visible(key, visible)
+        self.save()
+        log.info("项目已%s", "在手机端显示" if visible else "从手机端隐藏")
+
+    def remove(self, key, *, forget=False):
+        path = next((p["path"] for p in self.host.projects.describe(local=True) if p["id"] == key), None)
+        self.host.projects.remove(key)
+        if forget:
+            self.recent = [p for p in self.recent if p != path]
+        self.save()
+        log.info("已移除共享项目，电脑文件保留")
+
+    def renew(self):
+        self.host.renew()
+        log.info("已刷新配对码，五分钟内有效")

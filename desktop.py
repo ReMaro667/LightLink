@@ -1,0 +1,621 @@
+"""LightLink desktop client. All Tk operations stay on the main thread."""
+import ctypes
+import logging
+import queue
+import socket
+import sys
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageTk
+from bridge import Projects, SecureHost, Problem, PRIVATE, lan_ip
+from dashboard import Dashboard
+from sync_probe import find_codex
+
+INK = "#22233e"
+ACCENT = "#414bcb"
+MUTED = "#67687a"
+WASH = "#eeeffe"
+BG = "#f6f5f0"
+LINE = "#e9e7e3"
+WHITE = "#fffefa"
+log = logging.getLogger("lightlink")
+
+
+def qr_image(matrix, width):
+    n = len(matrix)
+    raw = Image.frombytes("L", (n, n), b"".join(matrix))
+    square = Image.new("L", (n+8, n+8), 255)
+    square.paste(raw, (4, 4))
+    side = max(1, width//(n+8))*(n+8)
+    return square.resize((side, side), Image.Resampling.NEAREST)
+
+
+def render_icon(kind, scale, color=ACCENT):
+    """Rasterize the whole shape at 8x, with a single resampling step at the actual DPI."""
+    w,h = {"on":(44,26), "off":(44,26), "folder":(40,40), "more":(22,20),
+           "phone":(48,48), "corners":(32,32)}.get(kind,(20,20))
+    size = (int(w*scale+.5),int(h*scale+.5))
+    image = Image.new("RGBA", (size[0]*8,size[1]*8))
+    pen = ImageDraw.Draw(image)
+    sx,sy = image.width/w,image.height/h
+    def point(x,y):
+        return round(x*sx),round(y*sy)
+    def bounds(x,y,x2,y2):
+        right,bottom = point(x2,y2)
+        return (*point(x,y),right-1,bottom-1)
+    def line(*coords, stroke=1.8):
+        pen.line([point(x,y) for x,y in coords], fill=color, width=round(stroke*sx), joint="curve")
+    def box(x,y,x2,y2,r,fill=None,stroke=1.8):
+        pen.rounded_rectangle(bounds(x,y,x2,y2),radius=round(r*sx),fill=fill,
+                              outline=None if fill else color,width=round(stroke*sx))
+    if kind in ("on","off"):
+        box(1,1,43,25,12,ACCENT if kind=="on" else "#9596a8")
+        x=31 if kind=="on" else 13
+        pen.ellipse(bounds(x-9,4,x+9,22),fill="#ffffff")
+    elif kind=="folder":
+        box(0,0,40,40,12,WASH)
+        box(9,15,31,29,3)
+        line((10,18),(10,14),(11,12),(17,12),(20,15))
+        line((10,19),(30,19),stroke=1.6)
+    elif kind=="more":
+        for x in (4,11,18):
+            pen.ellipse(bounds(x-1.8,8.2,x+1.8,11.8),fill=color)
+    elif kind=="phone":
+        box(0,0,48,48,14,WHITE)
+        box(14,8,34,40,4,stroke=2)
+        line((21,12),(27,12),stroke=2)
+        line((22,35),(26,35),stroke=2)
+        pen.ellipse(bounds(31,30,47,46),fill=WHITE)
+        pen.ellipse(bounds(33.5,32.5,44.5,43.5),fill=color)
+    elif kind=="corners":
+        box(0,0,32,32,15,WASH)
+    elif kind=="projects":
+        box(5,5,19,16,2,stroke=1.6)
+        line((6,6),(6,3),(11,3),(13,5),stroke=1.6)
+        line((2,7),(2,17),(3,18),(15,18),stroke=1.6)
+    elif kind=="terminal":
+        line((3,4),(9,10),(3,16))
+        line((10,16),(18,16))
+    elif kind=="search":
+        pen.ellipse(bounds(1,1,16,16),outline=color,width=round(1.8*sx))
+        line((13,13),(19,19))
+    elif kind=="plus":
+        line((3,10),(17,10));line((10,3),(10,17))
+    else:
+        raise ValueError(kind)
+    return image.resize(size,Image.Resampling.LANCZOS)
+
+
+class Events(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.lines = queue.Queue(maxsize=500)
+        self.setFormatter(logging.Formatter("%(asctime)s\t%(message)s", "%H:%M:%S"))
+
+    def emit(self, record):
+        try:
+            self.lines.put_nowait((record.levelno, self.format(record)))
+        except queue.Full:
+            pass
+
+
+class Window:
+    def __init__(self, root, projects, ip):
+        self.root = root
+        self.initial = projects
+        self.ip = ip
+        self.ready = queue.SimpleQueue()
+        self.panel = None
+        self.starting = False
+        self.ending = False
+        self.logs = Events()
+        log.setLevel(logging.INFO)
+        log.addHandler(self.logs)
+        self.rows = self.matrix = self.presence = None
+        self.last_error = ""
+        self.scale = max(1.0, root.winfo_fpixels("1i") / 96)
+        self.icons = {}
+        self.expanded = False
+        u = self.u
+        root.title("轻连   ·   LightLink")
+        root.configure(bg=BG)
+        root.geometry(f"{min(u(980),root.winfo_screenwidth()-40)}x{min(u(650),root.winfo_screenheight()-85)}")
+        root.minsize(u(772),u(505))
+        root.protocol("WM_DELETE_WINDOW", self.quit)
+        root.report_callback_exception = self.callback_error
+        icon = (Path(sys._MEIPASS)/"LightLink.ico" if getattr(sys,"frozen",False)
+                else Path(__file__).parent/".tools"/"windows"/"LightLink.ico")
+        sidebar = tk.Frame(root,bg=BG,width=u(208))
+        sidebar.pack(side="left",fill="y")
+        sidebar.pack_propagate(False)
+        tk.Frame(root,bg=LINE,width=1).pack(side="left",fill="y")
+        bar = tk.Frame(sidebar,bg=BG)
+        bar.pack(fill="x",padx=u(23),pady=(u(29),u(20)))
+        if icon.exists():
+            root.iconbitmap(str(icon))
+            with Image.open(icon) as im:
+                self.logo = ImageTk.PhotoImage(im.resize((u(31),u(31)),Image.Resampling.LANCZOS))
+            tk.Label(bar,image=self.logo,bg=BG).pack(side="left",padx=(0,u(9)))
+        self.text(bar,"轻连",20,bold=True).pack(side="left")
+        self.text(sidebar,socket.gethostname(),14,INK,True).pack(fill="x",padx=u(23))
+        self.text(sidebar,"本机  ·  Codex",12,MUTED).pack(fill="x",padx=u(23),pady=(u(4),u(24)))
+        self.tabs = []
+        for i, title in enumerate(("共享项目", "运行日志")):
+            tab = self.button(sidebar,title,lambda idx=i:self.page(idx))
+            tab.config(anchor="w",font=self.font(15,True),pady=u(11),compound="left",text="  "+title)
+            tab.pack(fill="x",padx=u(14),pady=u(4))
+            self.tabs.append(tab)
+        self.text(sidebar,"代码只读    ·    v0.5",12,MUTED).pack(side="bottom",anchor="w",padx=u(23),pady=u(21))
+        self.body=tk.Frame(root,bg=WHITE)
+        self.body.pack(fill="both",expand=True)
+        footer = tk.Frame(self.body,bg=WHITE)
+        footer.pack(side="bottom",fill="x",padx=u(27),pady=(0,u(20)))
+        self.endpoint = self.text(footer,"正在查找局域网接口…",12,MUTED)
+        self.endpoint.pack(side="left")
+        self.text(footer,"最小化后保持运行",12,MUTED).pack(side="right")
+        self.home = tk.Frame(self.body,bg=WHITE)
+        self.journal = tk.Frame(self.body,bg=WHITE)
+        self.make_home()
+        self.make_log()
+        self.page(0)
+        root.bind("<MouseWheel>",self.wheel)
+        root.bind("<Control-l>",lambda e:self.page(1))
+        root.bind("<Control-o>",lambda e:self.add() if self.panel else None)
+        root.bind("<Control-f>",lambda e:self.show_search())
+        self.start()
+        self.tick()
+
+    def u(self, n):
+        return int(n*self.scale+0.5)
+
+    def icon(self,kind,color=ACCENT):
+        key = kind,color
+        if key not in self.icons:
+            self.icons[key]=ImageTk.PhotoImage(render_icon(kind,self.scale,color))
+        return self.icons[key]
+
+    def font(self,size,bold=False):
+        return ("Microsoft YaHei UI",-self.u(size),"bold" if bold else "normal")
+
+    def text(self,parent,text,size=14,color=INK,bold=False):
+        return tk.Label(parent,text=text,font=self.font(size,bold),fg=color,bg=parent["bg"],
+                        bd=0,highlightthickness=0,anchor="w",padx=0,pady=0)
+
+    def button(self,parent,title,fn,primary=False):
+        return tk.Button(parent,text=title,command=fn,relief="flat",bd=0,cursor="hand2",
+                         font=self.font(13,True),bg=ACCENT if primary else WASH,fg=WHITE if primary else ACCENT,
+                         activebackground="#353db8" if primary else "#dfe1ff",activeforeground=WHITE if primary else ACCENT,
+                         padx=self.u(15),pady=self.u(8),highlightthickness=0)
+
+    def page(self, index):
+        if index!=0:
+            self.expand_code(False)
+        for i, frame in enumerate((self.home,self.journal)):
+            color=ACCENT if i==index else MUTED
+            self.tabs[i].configure(bg="#e5e6fc" if i==index else BG,fg=color,
+                                   image=self.icon(("projects","terminal")[i],color))
+            if i==index:
+                frame.pack(fill="both",expand=True,padx=self.u(24),pady=self.u(18))
+            else:
+                frame.pack_forget()
+
+    def make_home(self):
+        u = self.u
+        self.hero=tk.Frame(self.home,bg=WASH,height=u(96))
+        self.hero.pack(fill="x",pady=(u(7),u(10)))
+        self.hero.pack_propagate(False)
+        # Only the four corners need sprites. The center stretches without scaling any icon.
+        corners=render_icon("corners",self.scale)
+        half=corners.width//2
+        for x in (0,1):
+            for y in (0,1):
+                left=x*(corners.width-half)
+                top=y*(corners.height-half)
+                tile=ImageTk.PhotoImage(corners.crop((left,top,left+half,top+half)))
+                corner=tk.Label(self.hero,bg=WHITE,image=tile,bd=0,padx=0,pady=0)
+                corner.image=tile
+                corner.place(relx=x,rely=y,anchor=("s" if y else "n")+("e" if x else "w"))
+        self.phone=tk.Label(self.hero,bg=WASH,bd=0,image=self.icon("phone",MUTED))
+        self.phone.pack(side="left",padx=(u(21),u(16)))
+        self.connection=self.button(self.hero,"正在启动",self.manage_connection)
+        self.connection.config(state="disabled",bg=WHITE)
+        self.connection.pack(side="right",padx=u(21))
+        summary=tk.Frame(self.hero,bg=WASH)
+        summary.pack(side="left",expand=True,fill="x")
+        self.badge=self.text(summary,"正在启动",19,INK,True)
+        self.badge.pack(fill="x")
+        self.desc=self.text(summary,"正在检查本机网络",13,MUTED)
+        self.desc.pack(fill="x",pady=(u(5),0))
+
+        self.pair=tk.Frame(self.home,bg=WHITE)
+        self.code=tk.Label(self.pair,bg="#ffffff",bd=0,padx=0,pady=0)
+        self.code.pack(side="left",padx=(u(12),u(20)))
+        instructions=tk.Frame(self.pair,bg=WHITE)
+        instructions.pack(side="left",fill="x",expand=True)
+        self.text(instructions,"用轻连扫码连接",16,bold=True).pack(anchor="w")
+        self.text(instructions,"手机和电脑需连接同一局域网。",13,MUTED).pack(anchor="w",pady=(u(7),u(3)))
+        self.text(instructions,"配对码仅限使用一次，请勿分享。",13,MUTED).pack(anchor="w")
+        self.renew=self.button(instructions,"刷新配对码",self.renew_code)
+        self.renew.pack(anchor="w",pady=(u(12),0))
+        left = self.home
+        self.head = head = tk.Frame(left,bg=WHITE)
+        head.pack(fill="x",padx=u(6),pady=u(14))
+        self.count = self.text(head,"共享项目",18,bold=True)
+        self.count.pack(side="left")
+        self.add_button = self.button(head," 添加项目",self.add,True)
+        self.add_button.config(image=self.icon("plus",WHITE),compound="left")
+        self.add_button.pack(side="right")
+        self.add_button.config(state="disabled")
+        self.search_button=self.button(head," 搜索",self.show_search)
+        self.search_button.config(image=self.icon("search",MUTED),compound="left",bg=WHITE,fg=MUTED)
+        self.search_button.pack(side="right",padx=(0,u(8)))
+        self.search_box=tk.Frame(left,bg=BG)
+        self.text(self.search_box,"项目名或路径",13,MUTED).pack(side="left",padx=u(12))
+        self.query=tk.StringVar(master=self.root)
+        self.search=tk.Entry(self.search_box,bg=BG,fg=INK,insertbackground=INK,relief="flat",
+                             textvariable=self.query,font=self.font(14),highlightthickness=0)
+        self.search.pack(side="left",fill="x",expand=True,pady=u(9))
+        self.search.bind("<Escape>",lambda e:self.close_search())
+        self.button(self.search_box,"关闭",self.close_search).pack(side="right")
+        self.query.trace_add("write",lambda *_:self.filter_rows())
+        tk.Frame(left,bg=LINE,height=1).pack(fill="x",padx=u(6))
+        scroll = ttk.Scrollbar(left,orient="vertical")
+        self.canvas = tk.Canvas(left,bg=WHITE,bd=0,highlightthickness=0,yscrollcommand=scroll.set,
+                                yscrollincrement=u(20),width=10,height=10)
+        scroll.config(command=self.canvas.yview)
+        def layout(_=None):
+            self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+            if self.entries.winfo_reqheight()>self.canvas.winfo_height():
+                scroll.pack(side="right",fill="y",before=self.canvas)
+            else:
+                scroll.pack_forget()
+        self.canvas.pack(fill="both",expand=True)
+        self.entries = tk.Frame(self.canvas,bg=WHITE)
+        window = self.canvas.create_window((0,0),window=self.entries,anchor="nw")
+        self.canvas.bind("<Configure>",lambda e:(self.canvas.itemconfigure(window,width=e.width),layout()))
+        self.entries.bind("<Configure>",layout)
+
+    def show_search(self):
+        self.page(0)
+        self.search_box.pack(fill="x",after=self.head,padx=self.u(6),pady=(0,self.u(10)))
+        self.search.focus_set()
+        self.search.selection_range(0,"end")
+
+    def close_search(self):
+        self.search_box.pack_forget()
+        self.query.set("")
+        self.search_button.focus_set()
+
+    def filter_rows(self):
+        if self.rows is not None:
+            self.draw_rows(*self.rows)
+            self.canvas.yview_moveto(0)
+
+    def manage_connection(self):
+        if not self.panel:
+            self.start()
+            return
+        state=self.panel.state()
+        if state["paired"] or not state["qr"]:
+            self.renew_code()
+        else:
+            self.expand_code(not self.expanded)
+
+    def expand_code(self,show):
+        show=bool(show and self.matrix)
+        if show:
+            if not self.expanded:
+                self.pair.pack(fill="x",before=self.head)
+            self.photo=ImageTk.PhotoImage(qr_image(self.matrix,self.u(200)))
+            self.code.config(image=self.photo)
+            self.connection.config(text="收起配对码")
+        else:
+            self.pair.pack_forget()
+            self.code.config(image="")
+            self.photo=None
+            if self.matrix:
+                self.connection.config(text="显示配对码")
+        self.expanded=show
+
+    def wheel(self,event):
+        if self.home.winfo_ismapped() and self.entries.winfo_reqheight()>self.canvas.winfo_height():
+            self.canvas.yview_scroll(-3 if event.delta>0 else 3,"units")
+
+    def make_log(self):
+        u = self.u
+        header=tk.Frame(self.journal,bg=WHITE)
+        header.pack(fill="x",padx=u(22),pady=u(18))
+        self.text(header,"运行日志",18,bold=True).pack(side="left")
+        self.text(header,"仅本次运行  ·  最近 300 条",12,MUTED).pack(side="left",padx=u(12))
+        self.button(header,"清空",self.clear).pack(side="right")
+        box=tk.Frame(self.journal,bg="#000000")
+        box.pack(fill="both",expand=True,padx=u(4),pady=(0,u(8)))
+        self.history=tk.Text(box,bg="#000000",fg="#ededed",relief="flat",bd=0,highlightthickness=0,
+                             font=self.font(14),wrap="char",selectbackground="#315583",selectforeground="#ffffff",
+                             state="disabled",padx=u(15),pady=u(12),spacing3=u(6),width=10,height=5)
+        self.history.tag_configure("time",foreground="#94b7cc",font=("Consolas",-u(15)))
+        self.history.tag_configure("warning",foreground="#ffcc66")
+        self.history.tag_configure("error",foreground="#ff8177")
+        scrollbar=ttk.Scrollbar(box,orient="vertical",command=self.history.yview)
+        self.history.pack(fill="both",expand=True)
+        def position(first,last):
+            scrollbar.set(first,last)
+            if float(first)>0 or float(last)<1:
+                if not scrollbar.winfo_manager():
+                    scrollbar.pack(side="right",fill="y",before=self.history)
+            elif scrollbar.winfo_manager():
+                scrollbar.pack_forget()
+        self.history.configure(yscrollcommand=position)
+
+    def clear(self):
+        self.history.configure(state="normal")
+        self.history.delete("1.0","end")
+        self.history.configure(state="disabled")
+
+    def drain(self):
+        if self.logs.lines.empty():
+            return
+        follow=self.history.yview()[1]>=.99
+        self.history.configure(state="normal")
+        while not self.logs.lines.empty():
+            level,line=self.logs.lines.get_nowait()
+            tag="error" if level>=logging.ERROR else "warning" if level>=logging.WARNING else "info"
+            timestamp,_,message=line.partition("\t")
+            self.history.insert("end",timestamp+"  ","time")
+            self.history.insert("end",message+"\n",tag)
+        count=int(self.history.index("end-1c").split(".")[0])-1
+        if count>300:
+            self.history.delete("1.0",f"{count-299}.0")
+        if follow:
+            self.history.see("end")
+        self.history.configure(state="disabled")
+
+    def start(self):
+        if self.starting:
+            return
+        self.starting=True
+        self.connection.config(text="正在启动",state="disabled")
+        self.badge.config(text="正在启动",fg=MUTED)
+        self.desc.config(text="正在查找局域网接口…")
+        self.phone.config(image=self.icon("phone",MUTED))
+        log.info("轻连启动，正在检查 Codex 和局域网")
+        def worker():
+            try:
+                find_codex()
+                ip=self.ip or lan_ip()
+                if not ip or not any(ip in network for network in PRIVATE):
+                    raise ValueError("没有找到局域网地址，请连接家庭或办公网络后重试")
+                host=SecureHost(ip,0,Projects())
+                try:
+                    self.ready.put(Dashboard(host, initial=self.initial))
+                except Exception:
+                    host.server_close()
+                    host.projects.close()
+                    raise
+            except Exception as exc:
+                self.ready.put(exc)
+        threading.Thread(target=worker,daemon=True).start()
+
+    def tick(self):
+        if self.ending:
+            return
+        try:
+            if not self.ready.empty():
+                item=self.ready.get_nowait()
+                self.starting=False
+                if isinstance(item,Exception):
+                    log.error("服务启动失败 · %s",item)
+                    self.badge.config(text="服务未启动",fg="#a23c26")
+                    self.phone.config(image=self.icon("phone","#c6392e"))
+                    self.desc.config(text="请在运行日志中查看原因")
+                    self.endpoint.config(text="服务启动失败")
+                    self.connection.config(text="重新启动",state="normal")
+                else:
+                    self.panel=item
+                    host=item.host
+                    threading.Thread(target=host.serve_forever,kwargs={"poll_interval":.2},daemon=True).start()
+                    endpoint=f"{host.server_address[0]}:{host.server_port}"
+                    self.endpoint.config(text="局域网服务运行中    ·    "+endpoint)
+                    log.info("局域网服务已启动 · %s",endpoint)
+                    self.add_button.config(state="normal")
+                    self.connection.config(state="normal")
+            if self.panel:
+                self.update_panel()
+            self.drain()
+        finally:
+            self.root.after(500,self.tick)
+
+    def update_panel(self):
+        if self.last_error!=self.panel.warning:
+            self.last_error=self.panel.warning
+            if self.last_error:
+                messagebox.showwarning("项目记录未保存",self.last_error,parent=self.root)
+        state=self.panel.state()
+        rows=(state["projects"],state["recent"],state["unavailable"])
+        if self.rows!=rows:
+            self.rows=rows
+            self.draw_rows(*rows)
+        presence=state["presence"]
+        labels={"online":"手机在线","waiting":"等待配对","background":"手机在后台","idle":"已配对 · 暂无活动"}
+        if self.presence!=presence:
+            self.presence=presence
+            log.info(labels[presence])
+        title=labels[presence]
+        color={"online":"#0caa75","background":"#db9724","idle":MUTED,"waiting":ACCENT}[presence]
+        if self.matrix is not state["qr"]:
+            self.matrix=state["qr"]
+            self.expand_code(self.expanded and bool(self.matrix))
+        if state["paired"]:
+            age=state["age"]
+            elapsed="刚刚" if age<5 else f"{age} 秒前" if age<60 else f"{age//60} 分钟前"
+            note={"online":"已通过局域网连接","background":"返回前台自动检查连接",
+                  "idle":"手机可能已熄屏或离线"}[presence]
+            detail=f"{note}  ·  上次联系 {elapsed}"
+            action="解除配对"
+        elif self.matrix:
+            left=state["remaining"]
+            detail=f"用手机扫码连接  ·  配对码有效期 {left//60:02d}:{left%60:02d}"
+            action="收起配对码" if self.expanded else "显示配对码"
+        else:
+            title="配对码已过期"
+            detail="刷新配对码后，用手机重新扫码"
+            color="#db9724"
+            action="刷新配对码"
+        self.phone.config(image=self.icon("phone",color))
+        self.badge.config(text=title,fg=INK)
+        self.desc.config(text=detail)
+        self.connection.config(text=action)
+
+    def draw_rows(self, projects, recent, unavailable):
+        u=self.u
+        for w in self.entries.winfo_children():
+            w.destroy()
+        term=self.query.get().strip().casefold()
+        total=len(projects)
+        if term:
+            projects=[p for p in projects if term in p["name"].casefold() or term in p["path"].casefold()]
+            recent=[p for p in recent if term in p.casefold()]
+            unavailable=[p for p in unavailable if term in p.casefold()]
+        count=f"{len(projects)} / {total}" if term else str(total)
+        self.count.config(text="共享项目   "+count)
+        if term and not (projects or recent or unavailable):
+            self.text(self.entries,"没有符合条件的项目",15,MUTED).pack(pady=u(40))
+        elif not term and not projects and not unavailable:
+            self.text(self.entries,"还没有共享项目",16,INK,True).pack(pady=(u(40),u(6)))
+            self.text(self.entries,"添加 Codex 项目文件夹后，手机会自动同步列表。",13,MUTED).pack(pady=(0,u(35)))
+        def draw(name,path,action,title,active=False,item=None,missing=False):
+            line=tk.Frame(self.entries,bg=WHITE)
+            line.pack(fill="x",padx=u(7),pady=u(17))
+            if item:
+                key=item["id"]
+                shown=item["visible"]
+                def menu():
+                    popup=tk.Menu(line,tearoff=False,font=self.font(14))
+                    popup.add_command(label="移除项目…",command=lambda:self.remove(key,name))
+                    try:
+                        popup.tk_popup(more.winfo_rootx(),more.winfo_rooty()+more.winfo_height())
+                    finally:
+                        popup.grab_release()
+                more=self.button(line,"",menu)
+                more.configure(bg=WHITE,image=self.icon("more",MUTED),padx=u(10),pady=u(7))
+                more.pack(side="right",padx=(u(10),0))
+                switch=tk.Label(line,image=self.icon("on" if shown else "off"),bd=0,padx=0,pady=0,
+                                bg=WHITE,cursor="hand2",takefocus=True)
+                switch.pack(side="right")
+                caption=self.text(line,"在手机端显示" if shown else "手机端已隐藏",13,ACCENT if shown else MUTED)
+                caption.config(cursor="hand2")
+                caption.pack(side="right",padx=u(9))
+                def toggle(e):
+                    try:
+                        self.panel.set_visible(key,not shown)
+                        self.update_panel()
+                    except Problem as exc:
+                        self.alert(exc.text)
+                for control in (switch,caption):
+                    control.bind("<Button-1>",toggle)
+                    control.bind("<space>",toggle)
+                    control.bind("<Return>",toggle)
+                switch.bind("<FocusIn>",lambda e:switch.config(bg=WASH))
+                switch.bind("<FocusOut>",lambda e:switch.config(bg=WHITE))
+            else:
+                if missing:
+                    self.button(line,"移除",lambda:self.forget_unavailable(path)).pack(side="right",padx=(u(8),0))
+                self.button(line,title,action).pack(side="right",padx=(u(12),0))
+            glyph=tk.Label(line,image=self.icon("folder"),bg=WHITE,bd=0,padx=0,pady=0)
+            glyph.pack(side="left",padx=(0,u(12)))
+            meta=tk.Frame(line,bg=WHITE)
+            meta.pack(fill="x",expand=True,side="left")
+            self.text(meta,name+("  ·  回复中" if active else ""),15,INK,True).pack(anchor="w",fill="x")
+            detail=self.text(meta,path,12,MUTED)
+            detail.pack(anchor="w",fill="x")
+            detail.bind("<Configure>",lambda e:detail.config(wraplength=max(100,e.width-5)))
+            tk.Frame(self.entries,bg=LINE,height=1).pack(fill="x",padx=u(18))
+        for p in projects:
+            draw(p["name"],p["path"],None,None,p["busy"],p)
+        if unavailable:
+            self.text(self.entries,"目录暂不可用",15,"#a05b1c",True).pack(anchor="w",padx=u(8),pady=(u(18),u(4)))
+            for path in unavailable:
+                draw(Path(path).name or path,path,lambda p=path:self.retry(p),"重试",missing=True)
+        if recent:
+            self.text(self.entries,"最近使用",15,MUTED,True).pack(anchor="w",padx=u(20),pady=(u(18),u(4)))
+            for path in recent:
+                draw(Path(path).name or path,path,lambda p=path:self.add(p),"重新添加")
+
+    def retry(self,path):
+        try:
+            self.panel.retry(path)
+            self.update_panel()
+        except (OSError,ValueError,RuntimeError,Problem) as exc:
+            self.alert(exc.text if isinstance(exc,Problem) else "目录仍不可用，请检查磁盘或文件夹位置。")
+
+    def forget_unavailable(self,path):
+        if messagebox.askyesno("移除记录",f"从轻连移除此目录的记录？\n{path}",parent=self.root):
+            self.panel.forget_unavailable(path)
+            self.update_panel()
+
+    def add(self,path=None):
+        path=path or filedialog.askdirectory(parent=self.root,title="选择 Codex 项目文件夹",mustexist=True)
+        if not path:
+            return
+        try:
+            self.panel.add(path)
+            if self.search_box.winfo_manager():
+                self.close_search()
+            self.page(0)
+            self.update_panel()
+            self.canvas.yview_moveto(0)
+        except (OSError,Problem) as exc:
+            self.alert(exc.text if isinstance(exc,Problem) else "无法访问项目文件夹，请重新选择。")
+
+    def remove(self,key,name="此项目"):
+        if not messagebox.askyesno("移除项目",f"从轻连移除「{name}」？\n电脑文件和 Codex 历史会话将保留。",parent=self.root):
+            return
+        try:
+            self.panel.remove(key,forget=True)
+            self.update_panel()
+        except Problem as exc:
+            self.alert(exc.text)
+
+    def renew_code(self):
+        paired=self.panel.state()["paired"]
+        if paired and not messagebox.askyesno(
+                "解除配对","解除后，手机需要重新扫码才能访问共享项目。",parent=self.root):
+            return
+        if self.panel.state()["paired"]!=paired:
+            self.update_panel()
+            return
+        self.panel.renew()
+        self.update_panel()
+        if not paired:
+            self.expand_code(True)
+
+    def callback_error(self,kind,exc,tb):
+        self.alert("窗口操作失败 · "+kind.__name__+"  "+str(exc))
+
+    def alert(self,text):
+        log.warning(text)
+        messagebox.showwarning("轻连",text,parent=self.root)
+
+    def quit(self):
+        if self.panel and any(p["busy"] for p in self.panel.state()["projects"]):
+            if not messagebox.askyesno("退出轻连","仍有会话正在回复。确定要中断并退出吗？",parent=self.root):
+                return
+        self.ending=True
+        self.root.withdraw()
+        if self.panel:
+            host=self.panel.host
+            host.shutdown()
+            host.server_close()
+            host.projects.close()
+        log.removeHandler(self.logs)
+        self.root.destroy()
+
+
+def launch(projects,ip):
+    ctypes.windll.user32.SetProcessDPIAware()
+    root=tk.Tk()
+    window=Window(root,projects,ip)
+    root.mainloop()

@@ -1,0 +1,100 @@
+package local.lightlink;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import org.json.*;
+
+/** Compiled separately on the host JVM. Never packaged with the phone app. */
+public final class MobileContract {
+    static void check(boolean ok,String desc){
+        if(!ok)throw new AssertionError(desc);
+    }
+    static void testDrafts() throws Exception{
+        List<ReplyParts.Part> parts=ReplyParts.parse("例子\n\n```python\r\n  first()\r\n  second()\r\n```\r\n后续说明");
+        check(parts.size()==3&&parts.get(1).language.equals("python"),"code language");
+        check(parts.get(1).text.equals("  first()\r\n  second()"),"code whitespace");
+        check(ReplyParts.parse("```\n  still typing").get(0).text.equals("  still typing"),"streaming block");
+        check(ReplyParts.parse("~~~~js\n~~~\n~~~~").get(0).text.equals("~~~"),"nested fences");
+        check(!ReplyParts.parse("text ```inline```").get(0).code(),"inline text is not a fence");
+        check(ReplyParts.parse("first\n```sh\necho hi\n```\n~~~js\nx()\n~~~").size()==3,"adjacent blocks");
+        DraftBook book=new DraftBook();
+        book.put("p1/t1","第一份草稿");
+        book.put("p2/t1","同名会话，不同项目");
+        DraftBook.Pending sent=book.begin("p1/","第一条消息");
+        book.put("p1/","断线后的新内容");
+        DraftBook restored=new DraftBook();
+        restored.restore(book.snapshot());
+        check(restored.get("p1/t1").equals("第一份草稿"),"draft missing");
+        check(restored.get("p2/t1").equals("同名会话，不同项目"),"mixed projects");
+        check(restored.pending("p1/").id.equals(sent.id),"missing receipt id");
+        String keep=restored.delivered("p1/","p1/new",restored.get("p1/"));
+        check(keep.equals("断线后的新内容")&&restored.get("p1/new").equals(keep),"late receipt erased edits");
+        check(restored.get("p1/")==null&&restored.pending("p1/")==null,"stale draft");
+        restored.begin("p1/new","send");
+        check(restored.delivered("p1/new","p1/new"," send ").isEmpty(),"sent draft leaked");
+        for(int i=0;i<100;i++)restored.put("p1/"+i,String.join("",Collections.nCopies(8000,"字")));
+        check(restored.snapshot().length()<100000,"state too large");
+        restored.clear();check(restored.snapshot().equals("[]"),"different pairing");
+        System.out.println("PASS drafts: restoration, separation, late acknowledgements, size bound, clear");
+    }
+    static JSONObject status(Link client,String key,String id)throws Exception{
+        return client.post("status",new JSONObject().put("projectId",key).put("requestId",id));
+    }
+    public static void main(String[] args)throws Exception{
+        testDrafts();
+        if(args.length==0)return;
+        BufferedReader input=new BufferedReader(new InputStreamReader(System.in,StandardCharsets.UTF_8));
+        String raw=input.readLine();
+        String token=new Link(raw).post("pair",new JSONObject()).getString("token");
+        Link client=new Link(raw.substring(0,raw.lastIndexOf('|')+1)+token);
+        JSONObject state=client.post("status",new JSONObject());
+        check(state.optInt("syncVersion")>=1,"missing sync flag");
+        JSONArray projects=state.getJSONArray("projects");
+        List<String> ids=new ArrayList<>();
+        for(int i=0;i<projects.length();i++){
+            check(!projects.getJSONObject(i).has("path"),"path leaked");
+            ids.add(projects.getJSONObject(i).getString("id"));
+        }
+        String project=ids.get(0);
+        JSONObject initial=client.refresh("",null,ids,"","",true,()->true);
+        JSONObject cached=client.refresh("",null,ids,initial.getString("version"),"",true,()->true);
+        check(cached.optBoolean("unchanged")&&!cached.has("threads"),"missed version");
+        JSONObject legacy=client.refresh("",null,ids,"","",false,()->true);
+        JSONArray rows=initial.getJSONArray("threads");
+        check(rows.length()==ids.size()*50&&legacy.getJSONArray("threads").length()==rows.length(),"merged list");
+        check(rows.getJSONObject(0).getString("projectId").equals(ids.get(ids.size()-1)),"wrong order");
+        System.out.println("PASS sync: "+rows.length()+" rows, "+initial.toString().getBytes(StandardCharsets.UTF_8).length+
+                " bytes full, "+cached.toString().getBytes(StandardCharsets.UTF_8).length+" bytes unchanged");
+        String req=UUID.randomUUID().toString();
+        JSONObject send=new JSONObject().put("projectId",project).put("requestId",req).put("text","offline-test");
+        client.post("send",send); // simulate losing the response before it reached the UI
+        JSONObject receipt=status(client,project,req).getJSONObject("receipt");
+        check("sent".equals(receipt.getString("state")),"receipt lost");
+        String tid=receipt.getString("id");
+        check(client.post("send",send).getString("id").equals(tid),"replay returned different id");
+        JSONObject first=client.refresh(project,tid,ids,"","",true,()->true);
+        Link.Transcript chat=new Link.Transcript();
+        check(chat.apply(first).length()==2,"missing chat");
+        JSONObject delta=client.refresh(project,tid,ids,first.getString("version"),chat.prefix,true,()->true);
+        check(delta.has("lastMessage")&&!delta.has("messages"),"expected last message only");
+        check(chat.apply(delta).getJSONObject(1).getString("text").equals("ok updated"),"bad chat merge");
+        check(client.refresh(project,tid,ids,delta.getString("version"),chat.prefix,true,()->true).optBoolean("unchanged"),"chat cache");
+        chat.clear();
+        try{chat.apply(delta);throw new AssertionError("stale prefix accepted");}catch(JSONException expected){}
+        System.out.println("PASS receipt and chat");
+        input.readLine();
+        check(!status(client,project,req).has("receipt"),"receipt in hidden project");
+        JSONObject partial=client.refresh("",null,ids,initial.getString("version"),"",true,()->true);
+        check(partial.optInt("failed")==1,"missing project error");
+        check(partial.getJSONArray("threads").length()==rows.length()-50,"hidden rows remained");
+        System.out.println("PASS project hidden");
+        input.readLine();
+        try{
+            client.post("status",new JSONObject());
+            throw new AssertionError("old token accepted");
+        }catch(Link.Rejected e){check(e.status==401,"wrong rejection");}
+        System.out.println("PASS disconnected");
+    }
+}

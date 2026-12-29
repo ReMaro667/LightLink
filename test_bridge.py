@@ -1,0 +1,274 @@
+import http.client
+import unittest
+from bridge import Bridge, SecureHost, Problem, Projects, codex_name
+from dashboard import Dashboard
+from pathlib import Path
+import tempfile
+from unittest.mock import patch
+from sync_probe import Server
+from contextlib import ExitStack
+import hashlib
+import ipaddress
+import json
+import os
+import ssl
+import threading
+import time
+import uuid
+from types import SimpleNamespace
+from cryptography.hazmat.primitives import serialization, hashes
+
+
+class Local(unittest.TestCase):
+    def setUp(self):
+        self.bridge = Bridge(os.getcwd())
+        self.addCleanup(self.bridge.close)
+        self.host = h = SecureHost(ipaddress.ip_address("127.0.0.1"), 0, self.bridge)
+        self.addCleanup(h.server_close)
+        threading.Thread(target=h.serve_forever, daemon=True).start()
+        self.addCleanup(h.shutdown)
+        self.ctx = ssl.create_default_context(cadata=h.cert.public_bytes(serialization.Encoding.PEM).decode())
+        self.code = h.code
+        self.token = self.code
+
+    def post(self, path, status=200, **data):
+        conn = http.client.HTTPSConnection("127.0.0.1",self.host.server_port,context=self.ctx,timeout=55)
+        conn.connect()
+        self.assertEqual(hashlib.sha256(conn.sock.getpeercert(True)).hexdigest(),self.host.payload.split("|")[3])
+        try:
+            conn.request("POST", "/"+path, json.dumps(data),{"Authorization":"Bearer "+self.token})
+            response = conn.getresponse()
+            obj = json.loads(response.read())
+            self.assertEqual(response.status,status,obj.get("error"))
+            return obj
+        finally:
+            conn.close()
+
+    def test_auth(self):
+        self.assertTrue(self.host.qr)
+        self.post("list",401)
+        self.token = "wrong"
+        self.post("pair",401)
+        self.token = self.code
+        token = self.post("pair")["token"]
+        self.post("pair",401)
+        self.token = token
+        self.post("read",400,id="bad")
+        self.post("send",400,text="  ")
+        self.post("other",404)
+
+    def test_expiry(self):
+        self.host.expiry = 0
+        self.post("pair",401)
+
+    def test_projects(self):
+        self.post("status",401)
+        self.token=self.post("pair")["token"]
+        first=self.post("status")["projects"][0]["id"]
+        self.assertEqual(first,self.host.projects.add(self.bridge.root))
+        with tempfile.TemporaryDirectory() as d:
+            second=self.host.projects.add(d)
+            self.assertEqual(len(self.post("status")["projects"]),2)
+            for key in (first,second):
+                with self.host.projects.access(key) as item:
+                    item.query=lambda method, **kw: {"data":[
+                        {"id":"visible","cwd":kw["cwd"],"updatedAt":10},
+                        {"id":"hidden","cwd":str(Path(d).parent),"updatedAt":10}]}
+                    result=self.post("list",projectId=key)
+                    self.assertEqual(result["project"],codex_name(item.root))
+                    self.assertEqual([t["id"] for t in result["threads"]],["visible"])
+            self.bridge.query=lambda *a, **kw: {"thread":{"cwd":d}}
+            self.post("read",403,projectId=first,id=str(uuid.uuid4()))
+            self.post("send",403,projectId=first,id=str(uuid.uuid4()),text="probe")
+            self.post("send",403,projectId=d,text="probe")
+            with self.host.projects.access(second) as item:
+                with self.assertRaises(Problem):
+                    self.host.projects.remove(second)
+                with patch.object(item,"start",return_value={"id":"ok"}) as start:
+                    self.post("send",projectId=second,text="test")
+                    start.assert_called_once_with(None,"test")
+            self.host.projects.remove(second)
+            self.post("list",403,projectId=second)
+            self.assertEqual(self.post("status")["projects"][0]["id"],first)
+        self.host.renew()
+        self.post("status",401)
+
+    def test_hidden_blocks_old_id_and_default(self):
+        self.token=self.post("pair")["token"]
+        key=self.post("status")["projects"][0]["id"]
+        self.host.projects.set_visible(key, False)
+        self.assertEqual(self.post("status")["projects"], [])
+        self.assertFalse(self.host.dashboard_state()["projects"][0]["visible"])
+        for route in ("list","read","send"):
+            self.post(route,403,projectId=key)
+            self.post(route,403)
+        self.host.projects.set_visible(key, True)
+        self.assertEqual(self.post("status")["projects"][0]["id"],key)
+
+    def test_dashboard(self):
+        with tempfile.TemporaryDirectory() as d:
+            history=Path(d)/"history.json"
+            panel=Dashboard(self.host,history=history)
+            panel.add(d)
+            self.assertEqual(len(panel.state()["projects"]),2)
+            self.token=self.post("pair")["token"]
+            self.assertEqual(panel.state()["presence"],"online")
+            status=self.post("status",background=True)
+            self.assertTrue(all("path" not in p for p in status["projects"]))
+            self.assertEqual(panel.state()["presence"],"background")
+            self.host.last_seen-=20
+            self.assertEqual(panel.state()["presence"],"background")
+            self.post("status")
+            self.assertEqual(panel.state()["presence"],"online")
+            self.host.last_seen-=20
+            self.assertEqual(panel.state()["presence"],"idle")
+            self.post("remove",404,id=status["projects"][1]["id"])
+            panel.renew()
+            self.assertEqual(panel.state()["presence"],"waiting")
+            panel.remove(status["projects"][1]["id"])
+            self.assertIn(d,Dashboard(self.host,history=history).state()["recent"])
+            panel.add(d)
+            self.assertEqual(len(panel.state()["projects"]),2)
+
+    def test_project_label(self):
+        with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,{"CODEX_HOME":d}):
+            config=Path(d)/".codex-global-state.json"
+            config.write_text(json.dumps({"local-projects":{"abc":{"rootPaths":[d],"name":"Desktop project"}}}))
+            self.assertEqual(codex_name(Path(d)),"Desktop project")
+            config.write_text("invalid")
+            self.assertEqual(codex_name(Path(d)),Path(d).name)
+
+    def test_scope(self):
+        self.bridge.query = lambda *a, **kw: {"thread":{"cwd":str(self.bridge.root.parent)}}
+        with self.assertRaises(Problem) as error:
+            self.bridge.history(str(uuid.uuid4()))
+        self.assertEqual(error.exception.status,403)
+
+    def wait_turn(self, tid, project):
+        deadline = time.monotonic()+100
+        while time.monotonic()<deadline:
+            history=self.post("read",id=tid,projectId=project)
+            if not history["busy"]:
+                self.assertFalse(history["error"],history["error"])
+                return history["messages"][-1]["text"].strip()
+            time.sleep(1)
+        self.fail("Turn timeout")
+
+    @unittest.skipUnless(os.getenv("LIVE_CODEX")=="yes","Needs signed-in Codex")
+    def test_live(self):
+        other_project=self.host.projects.add(Path.cwd()/"android")
+        self.token = self.post("pair")["token"]
+        primary=self.post("status")["projects"][0]["id"]
+        self.assertIn("threads",self.post("list",projectId=primary))
+        marker = "LAN-"+uuid.uuid4().hex[:8]
+        tid = self.post("send",projectId=primary,text="Do not use tools. Reply only with "+marker)["id"]
+        print("Test ID",tid,flush=True)
+        self.assertEqual(self.wait_turn(tid,primary),marker)
+        self.assertIn(tid,[t["id"] for t in self.post("list",projectId=primary)["threads"]])
+        self.assertNotIn(tid,[t["id"] for t in self.post("list",projectId=other_project)["threads"]])
+        self.post("read",403,projectId=other_project,id=tid)
+        with ExitStack() as stack:
+            other = Server(stack)
+            other.call("thread/resume",threadId=tid,sandbox="read-only",approvalPolicy="never")
+            self.assertIn("占用", self.post("send",409,projectId=primary,id=tid,text="Do not use tools. Reply only OK.")["error"])
+        self.assertEqual(self.post("send",projectId=primary,id=tid,text="Repeat your previous answer followed by /2. Do not use tools.")["id"],tid)
+        self.assertEqual(self.wait_turn(tid,primary),marker+"/2")
+
+
+class PortableCache(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=Path(__file__).parent/".tools" if Path(".tools").is_dir() else None)
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.exe = self.base/"便携 App"/"LightLink.exe"
+        self.file = self.exe.parent/"data"/"projects.json"
+        self.legacy = self.base/"profile"/"LightLink"/"projects.json"
+        self.legacy.parent.mkdir(parents=True)
+        self.project = self.base/"项目 A"
+        self.project.mkdir()
+        for setting in [patch.dict(os.environ,{"LOCALAPPDATA":str(self.base/"profile")}),
+                        patch("dashboard.sys.frozen",True,create=True),
+                        patch("dashboard.sys.executable",str(self.exe))]:
+            setting.start()
+            self.addCleanup(setting.stop)
+
+    def launch(self, **kwargs):
+        return Dashboard(SimpleNamespace(projects=Projects()), **kwargs)
+
+    def test_restart_and_removal(self):
+        app=self.launch()
+        app.add(self.project)
+        app.add(self.project)
+        self.assertEqual(app.history,self.file)
+        self.assertFalse(self.legacy.exists())
+        self.assertEqual(json.loads(self.file.read_text("utf-8"))["shared"],[str(self.project)])
+        reopened=self.launch()
+        restored=reopened.host.projects.describe(local=True)
+        self.assertEqual([p["path"] for p in restored],[str(self.project)])
+        reopened.remove(restored[0]["id"])
+        self.assertFalse(self.launch().host.projects.describe())
+        self.assertIn(str(self.project),self.launch().recent)
+
+    def test_portable_visibility(self):
+        app=self.launch()
+        app.add(self.project)
+        app.add(self.base)
+        app.set_visible(app.host.projects.describe()[0]["id"],False)
+        self.assertEqual(json.loads(self.file.read_text("utf8"))["shared"],[str(self.base)])
+        reopened=self.launch()
+        local=reopened.host.projects.describe(local=True)
+        self.assertEqual([r["visible"] for r in local],[False,True])
+        self.assertEqual(len(reopened.host.projects.describe()),1)
+        reopened.remove(local[0]["id"],forget=True)
+        self.assertNotIn(str(self.project),self.launch().recent)
+        self.assertEqual(len(self.launch().host.projects.describe(local=True)),1)
+
+    def test_legacy_is_read_only(self):
+        old=json.dumps([str(self.project)])
+        self.legacy.write_text(old,"utf-8")
+        app=self.launch()
+        self.assertTrue(self.file.is_file())
+        self.assertEqual(app.recent,[str(self.project)])
+        self.assertFalse(app.host.projects.describe())
+        app.add(self.project)
+        self.assertEqual(self.legacy.read_text("utf-8"),old)
+        self.assertEqual(len(self.launch().host.projects.describe()),1)
+
+    def test_unavailable_folder_and_explicit_selection(self):
+        self.file.parent.mkdir(parents=True)
+        self.file.write_text(json.dumps({"shared":[str(self.base/"missing"),str(self.project)]}),"utf-8")
+        self.assertEqual(len(self.launch().host.projects.describe()),1)
+        self.launch(initial=[self.base])
+        self.assertEqual(self.launch().host.projects.describe(local=True)[0]["path"],str(self.base))
+
+    def test_no_appdata_fallback(self):
+        self.file.parent.parent.mkdir()
+        self.file.parent.write_text("blocked",encoding="utf-8")
+        app=self.launch()
+        app.add(self.project)
+        self.assertTrue(app.warning)
+        self.assertFalse(self.legacy.exists())
+
+    def test_unavailable_preserved_across_saves(self):
+        missing = str(self.base/"Removable")
+        hidden = str(self.base/"Offline")
+        self.file.parent.mkdir(parents=True)
+        self.file.write_text(json.dumps({"shared":[missing],"hidden":[hidden]}),"utf-8")
+        app = self.launch()
+        app.add(self.project)
+        self.assertEqual(len(app.host.projects.describe()),1)
+        reopened = self.launch()
+        self.assertEqual(reopened.unavailable,{missing:True,hidden:False})
+        with self.assertRaises(FileNotFoundError):
+            reopened.retry(missing)
+        Path(hidden).mkdir()
+        reopened.retry(hidden)
+        self.assertEqual(len(reopened.host.projects.describe()),1)
+        self.assertEqual(len(reopened.host.projects.describe(local=True)),2)
+        reopened.forget_unavailable(missing)
+        self.assertNotIn(missing,self.launch().unavailable)
+        self.assertNotIn(missing,json.loads(self.file.read_text("utf-8"))["shared"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

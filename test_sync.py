@@ -1,0 +1,259 @@
+"""Offline protocol tests. No user projects, credentials or actual model calls."""
+import ipaddress
+import queue
+import json
+import tempfile
+import threading
+import unittest
+import uuid
+from pathlib import Path
+from unittest.mock import patch, Mock
+
+from bridge import Projects, SecureHost, Problem, TurnPreview, chat_snapshot
+
+
+class SyncTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.projects = Projects()
+        self.addCleanup(self.projects.close)
+        self.labels = patch("bridge.codex_name", side_effect=lambda path: path.name)
+        self.labels.start()
+        self.addCleanup(self.labels.stop)
+        self.keys = []
+        for i in range(3):
+            path = self.root / str(i)
+            path.mkdir()
+            self.keys.append(self.projects.add(path))
+        self.host = SecureHost(ipaddress.ip_address("127.0.0.1"), 0, self.projects)
+        self.addCleanup(self.host.server_close)
+        self.token = self.host.dispatch("/pair", "Bearer "+self.host.code, {})["token"]
+        self.reader = patch("bridge.Server")
+        self.server = self.reader.start()
+        self.addCleanup(self.reader.stop)
+        self.server.return_value.p.poll.return_value = None
+        self.server.return_value.call.side_effect = self.fake_query
+
+    def fake_query(self, method, **kw):
+        self.assertEqual(method,"thread/list")
+        return {"data":[{"id":"test", "cwd":kw["cwd"], "updatedAt":int(Path(kw["cwd"]).name),
+                         "name":"title", "preview":"预览"*70},
+                        {"id":"out of scope", "cwd":str(self.root), "updatedAt":7}]}
+
+    def post(self, route, **data):
+        return self.host.dispatch("/"+route,"Bearer "+self.token,data)
+
+    def test_shared_reader_and_version(self):
+        self.assertEqual(self.post("status")["syncVersion"],1)
+        result=self.post("inbox",projectIds=self.keys+self.keys)
+        self.assertEqual(self.server.call_count,1)
+        self.assertEqual(self.server.return_value.call.call_count,3)
+        self.assertEqual([r["projectId"] for r in result["threads"]], self.keys[::-1])
+        self.assertNotIn(str(self.root),str(result))
+        v=result["version"]
+        same=self.post("inbox",projectIds=self.keys,version=v)
+        self.assertEqual(same,{"version":v,"unchanged":True})
+        self.assertLess(len(json.dumps(same)),len(json.dumps(result))//5)
+        self.projects.items[self.keys[0]].busy="test"
+        self.assertTrue(self.post("inbox",projectIds=self.keys,version=v)["threads"][-1]["busy"])
+        self.projects.remove(self.keys[1])
+        self.assertEqual(len(self.post("list",projectId=self.keys[0])["threads"]),1)
+        self.assertEqual(self.server.call_count,1)
+
+    def test_reader_recovery(self):
+        self.post("inbox",projectIds=self.keys)
+        self.server.return_value.p.poll.side_effect=[1,None,None]
+        self.assertEqual(len(self.post("inbox",projectIds=self.keys)["threads"]),3)
+        self.assertEqual(self.server.call_count,2)
+
+    def test_legacy_and_chat_changes(self):
+        key=self.keys[0]
+        b=self.projects.items[key]
+        b.read=Mock(return_value={"busy":False,"error":"","messages":[{"role":"me","text":"同一条内容"}]})
+        self.assertNotIn("version",self.post("read",projectId=key,id="t"))
+        args=dict(projectId=key,id="t",version="")
+        args["version"]=self.post("read",**args)["version"]
+        self.assertTrue(self.post("read",**args)["unchanged"])
+        b.read.return_value["error"]="回复中断"
+        self.assertEqual(self.post("read",**args)["error"],"回复中断")
+
+    def test_live_messages_only(self):
+        p=TurnPreview("test","one",[],"你好")
+        base=dict(threadId="test",turnId="one",itemId="agent")
+        def event(method,**values):
+            p.receive({"method":method,"params":dict(base,**values)})
+        event("item/agentMessage/delta",threadId="other",delta="wrong")
+        event("item/agentMessage/delta",turnId="other",delta="wrong")
+        event("item/reasoning/textDelta",delta="private")
+        event("item/completed",item={"id":"x","type":"commandExecution","text":"hidden"})
+        self.assertEqual(p.items(),[("userMessage","你好")])
+        event("item/agentMessage/delta",delta="a")
+        event("item/agentMessage/delta",delta="b")
+        self.assertEqual(p.items()[-1],("agentMessage","ab"))
+        event("item/completed",item={"type":"agentMessage","id":"agent","text":"final"})
+        self.assertEqual(p.items(),[("userMessage","你好"),("agentMessage","final")])
+
+    def test_live_cycle(self):
+        tid=str(uuid.uuid4())
+        key=self.keys[0]
+        writer=self.server.return_value
+        def call(method,**kw):
+            if method=="thread/start":return {"thread":{"id":tid}}
+            if method=="turn/start":return {"turn":{"id":"T"}}
+            if method=="thread/unsubscribe":return {}
+            raise AssertionError(method)
+        writer.call.side_effect=call
+        events=queue.Queue()
+        arrived=threading.Event()
+        def recv(_):
+            if events.empty():arrived.set()
+            return events.get(timeout=3)
+        writer.recv.side_effect=recv
+        events.put({"method":"item/agentMessage/delta","params":dict(threadId=tid,turnId="T",itemId="x",delta="partial")})
+        b=self.projects.items[key]
+        worker=threading.Thread
+        threads=[]
+        def capture(*args,**kwargs):
+            threads.append(worker(*args,**kwargs))
+            return threads[-1]
+        with patch("bridge.threading.Thread",side_effect=capture):
+            self.assertEqual(self.post("send",projectId=key,text="hello")["id"],tid)
+            self.assertTrue(arrived.wait(2))
+            live=self.post("read",projectId=key,id=tid)
+            self.assertTrue(live["busy"])
+            self.assertEqual(live["messages"][-1]["text"],"partial")
+            events.put({"method":"turn/completed","params":{"threadId":tid,"turn":{"id":"T","status":"completed"}}})
+        # Wait for the worker to release the writer before checking the canonical transcript.
+        threads[-1].join(2)
+        self.assertFalse(threads[-1].is_alive())
+        self.assertIsNone(b.preview)
+        b.history=Mock(return_value={"turns":[{"items":[{"type":"agentMessage","text":"canonical"}]}]})
+        final=self.post("read",projectId=key,id=tid)
+        self.assertFalse(final["busy"])
+        self.assertEqual(final["messages"][-1]["text"],"canonical")
+
+    def test_last_message_delta(self):
+        data={"version":"","prefix":""}
+        payload={"messages":[{"text":"old"},{"text":"a"}],"busy":True}
+        first=chat_snapshot(payload,data)
+        data.update(version=first["version"],prefix=first["prefix"])
+        self.assertTrue(chat_snapshot(payload,data)["unchanged"])
+        payload["messages"][-1]["text"]="ab"
+        delta=chat_snapshot(payload,data)
+        self.assertNotIn("messages",delta)
+        self.assertEqual(delta["lastMessage"]["text"],"ab")
+        payload["messages"][0]["text"]="different"
+        self.assertIn("messages",chat_snapshot(payload,data))
+
+    def test_partial_results_and_hidden_project(self):
+        first,second,third=self.keys
+        self.projects.items[second].list_threads=Mock(side_effect=RuntimeError("offline"))
+        self.projects.set_visible(third,False)
+        result=self.post("inbox",projectIds=self.keys)
+        self.assertEqual(result["failed"],2)
+        self.assertEqual([row["projectId"] for row in result["threads"]],[first])
+        with self.assertRaises(Problem) as exc:
+            self.post("inbox",projectIds=[third])
+        self.assertEqual(exc.exception.status,403)
+        for bad in (None, [],"no", [1], [{}]):
+            with self.assertRaises(Problem):
+                self.post("inbox",projectIds=bad)
+
+    def test_hide_during_inbox(self):
+        def hide():
+            self.projects.set_visible(self.keys[0],False)
+            return {"threads":[]}
+        self.projects.items[self.keys[2]].list_threads=hide
+        result=self.post("inbox",projectIds=self.keys)
+        self.assertEqual([r["projectId"] for r in result["threads"]],[self.keys[1]])
+
+    def test_hide_during_chat(self):
+        key=self.keys[0]
+        def read(_):
+            self.projects.set_visible(key,False)
+            return {"messages":[{"text":"not shared"}]}
+        self.projects.items[key].read=read
+        with self.assertRaises(Problem) as exc:
+            self.post("read",projectId=key,id="x")
+        self.assertEqual(exc.exception.status,403)
+
+    def test_renew_during_inbox(self):
+        def renew():
+            self.host.renew()
+            return {"threads":[]}
+        self.projects.items[self.keys[2]].list_threads=renew
+        with self.assertRaises(Problem) as exc:
+            self.post("inbox",projectIds=self.keys)
+        self.assertEqual(exc.exception.status,401)
+
+    def test_send_replay_and_pair_reset(self):
+        key=self.keys[0]
+        args=dict(projectId=key,requestId=str(uuid.uuid4()))
+        b=self.projects.items[key]
+        b.start=Mock(return_value={"id":"new"})
+        for _ in range(2):
+            self.assertEqual(self.post("send",text="个别消息示例",**args),{"id":"new"})
+        self.assertEqual(self.post("status",**args)["receipt"],{"state":"sent","id":"new"})
+        self.assertNotIn("个别消息示例",str(self.host.receipts.entries))
+        with self.assertRaises(Problem):
+            self.post("send",text="different",**args)
+        b.start.assert_called_once_with(None,"个别消息示例")
+        self.assertEqual(self.post("status",projectId=self.keys[1],requestId=args["requestId"])["receipt"]["state"],"unknown")
+        self.projects.set_visible(key,False)
+        self.assertNotIn("receipt",self.post("status",**args))
+        self.projects.set_visible(key,True)
+        self.host.renew()
+        self.token=self.host.dispatch("/pair","Bearer "+self.host.code,{})["token"]
+        self.assertEqual(self.post("status",**args)["receipt"]["state"],"unknown")
+
+    def test_duplicate_while_sending(self):
+        key=self.keys[0]
+        args=dict(projectId=key,requestId=str(uuid.uuid4()))
+        started=threading.Event()
+        release=threading.Event()
+        def start(*_):
+            started.set()
+            release.wait(4)
+            return {"id":"first"}
+        self.projects.items[key].start=Mock(side_effect=start)
+        thread=threading.Thread(target=self.post,args=("send",),kwargs=dict(args,text="hello"))
+        thread.start()
+        try:
+            self.assertTrue(started.wait(2))
+            self.assertEqual(self.post("status",**args)["receipt"]["state"],"pending")
+            with self.assertRaises(Problem):
+                self.post("send",text="hello",**args)
+        finally:
+            release.set()
+            thread.join(3)
+        self.assertEqual(self.post("status",**args)["receipt"]["state"],"sent")
+        self.assertEqual(self.projects.items[key].start.call_count,1)
+
+    def test_ambiguous_failure_is_not_replayed(self):
+        key=self.keys[0]
+        args=dict(projectId=key,requestId=str(uuid.uuid4()))
+        b=self.projects.items[key]
+        b.start=Mock(side_effect=OSError())
+        with self.assertRaises(OSError):
+            self.post("send",text="hello",**args)
+        self.assertEqual(self.post("status",**args)["receipt"]["state"],"unknown")
+        with self.assertRaises(Problem):
+            self.post("send",text="hello",**args)
+        b.start.assert_called_once()
+        b.start.side_effect=Problem(409,"busy")
+        args["requestId"]=str(uuid.uuid4())
+        with self.assertRaises(Problem):
+            self.post("send",text="hello",**args)
+        self.assertEqual(self.post("status",**args)["receipt"]["state"],"rejected")
+
+    def test_receipt_validation_and_bound(self):
+        key=self.keys[0]
+        self.projects.items[key].start=Mock(return_value={"id":"sample"})
+        for rid in (None,"",[],42,"bad"):
+            with self.assertRaises(Problem):
+                self.post("send",projectId=key,requestId=rid,text="sample")
+        for _ in range(140):
+            self.post("send",projectId=key,requestId=str(uuid.uuid4()),text="sample")
+        self.assertEqual(len(self.host.receipts.entries),128)
