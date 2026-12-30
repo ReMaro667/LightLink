@@ -67,6 +67,27 @@ public final class MobileContract {
         check(drafts.pending(b)==null&&drafts.pending(a)!=null&&"second".equals(drafts.get(b)),"crossed drafts");
         drafts.forget("old");
         check(drafts.pending(a)==null&&drafts.get(a)==null&&"second".equals(drafts.get(b)),"forget isolation");
+        Map<String,JSONObject> shared=new LinkedHashMap<>();
+        shared.put("shop",new JSONObject().put("name","商城后台"));
+        shared.put("app",new JSONObject().put("name","轻连"));
+        JSONArray inbox=new JSONArray()
+                .put(new JSONObject().put("projectId","hidden").put("id","stale"))
+                .put(new JSONObject().put("projectId","shop").put("id","1").put("title","订单"))
+                .put(new JSONObject().put("projectId","app").put("id","1").put("title","Android").put("preview","心跳"))
+                .put(new JSONObject().put("projectId","shop").put("id","2").put("title","库存"));
+        ThreadIndex index=new ThreadIndex();
+        index.update(new JSONObject().put("threads",inbox).put("version","v1"),shared.keySet());
+        check(index.counts.get("shop")==2&&index.rows.size()==3,"hidden or miscounted");
+        check(index.visible(shared,"","android").size()==1&&index.visible(shared,"shop","心跳").isEmpty(),"query scope");
+        check(index.visible(shared,"","商城").size()==2&&index.visible(shared,"app","").size()==1,"project filter");
+        ComputerBook marked=previous.remember("app","1").rename("old","家里").sync(home,"NEW");
+        marked=ComputerBook.load(marked.snapshot(),"");
+        check(index.resume(marked.active()).getString("projectId").equals("app"),"resume by project AND thread");
+        check(index.resume(marked.select(other).active()).getString("projectId").equals("shop"),"first visit uses latest");
+        check(marked.remember("shop","")==marked,"unsent chat replaced saved position");
+        check(marked.add(home).active().thread.isEmpty(),"re-pair reused old position");
+        index.clear();
+        check(index.resume(marked.active())==null&&index.counts.isEmpty()&&index.version.isEmpty(),"stale inbox");
         ComputerBook paired=restored.add(new Link(first.replace('x','z')));
         check(paired.entries.size()==2&&!paired.entries.containsKey("old")&&paired.active().title().equals("家里"),"duplicate PC");
         check(paired.rename(paired.selected,"").active().title().equals("DESKTOP"),"clear alias");
@@ -76,7 +97,7 @@ public final class MobileContract {
         check(ComputerBook.load(paired.remove(other).snapshot(),"").active()==null,"empty list");
         try{ComputerBook.load("{\"format\":2}","");throw new AssertionError("unknown format");}
         catch(JSONException expected){}
-        System.out.println("PASS computers: migration, relay, same LAN address and name, drafts, rename, re-pair and forget");
+        System.out.println("PASS computers: migration, relay, same address and name, drafts, rename, re-pair, project filter, search and per-PC resume");
     }
     static JSONObject status(Link client,String key,String id)throws Exception{
         return client.post("status",new JSONObject().put("projectId",key).put("requestId",id));

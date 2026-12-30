@@ -6,8 +6,12 @@ import org.json.*;
 /** Immutable snapshots. Commit the whole book in PairVault before activating a change. */
 final class ComputerBook {
     static final class Entry {
-        final String id, pin, name, alias, saved;
+        final String id, pin, name, alias, saved, project, thread;
         Entry(String id,String pin,String name,String alias,String saved){
+            this(id,pin,name,alias,saved,"","");
+        }
+        Entry(String id,String pin,String name,String alias,String saved,String project,String thread){
+            this.project=project;this.thread=thread;
             this.id=id;this.pin=pin;this.name=name;this.alias=alias;this.saved=saved;
         }
         String title(){
@@ -49,14 +53,16 @@ final class ComputerBook {
             String pin=new Link(saved).pin;
             if(id.isEmpty()||id.contains("/")||rows.containsKey(id)||!pins.add(pin))
                 throw new JSONException("电脑记录无效");
-            rows.put(id,new Entry(id,pin,item.optString("name"),item.optString("alias"),saved));
+            rows.put(id,new Entry(id,pin,item.optString("name"),item.optString("alias"),saved,
+                    item.optString("project"),item.optString("thread")));
         }
         return new ComputerBook(rows,data.getString("selected"));
     }
     String snapshot()throws JSONException{
         JSONArray list=new JSONArray();
         for(Entry e:entries.values())list.put(new JSONObject().put("id",e.id)
-                .put("alias",e.alias).put("name",e.name).put("saved",e.saved));
+                .put("alias",e.alias).put("name",e.name).put("saved",e.saved)
+                .put("project",e.project).put("thread",e.thread));
         return new JSONObject().put("format",1).put("selected",selected).put("computers",list).toString();
     }
     ComputerBook add(Link link){
@@ -88,13 +94,19 @@ final class ComputerBook {
     }
     ComputerBook rename(String id,String alias){
         Entry e=require(id);
-        return replace(new Entry(id,e.pin,e.name,alias.trim(),e.saved));
+        return replace(new Entry(id,e.pin,e.name,alias.trim(),e.saved,e.project,e.thread));
+    }
+    // Store only IDs, never message bodies or conversation titles, in the encrypted book.
+    ComputerBook remember(String project,String thread){
+        Entry e=active();
+        if(e==null||thread.isEmpty()||(e.project.equals(project)&&e.thread.equals(thread)))return this;
+        return replace(new Entry(e.id,e.pin,e.name,e.alias,e.saved,project,thread));
     }
     ComputerBook sync(Link link,String name){
         Entry e=active();
         if(e==null||!e.pin.equals(link.pin))return this;
         String saved=link.snapshot();
         if(e.name.equals(name)&&e.saved.equals(saved))return this;
-        return replace(new Entry(e.id,e.pin,name,e.alias,saved));
+        return replace(new Entry(e.id,e.pin,name,e.alias,saved,e.project,e.thread));
     }
 }

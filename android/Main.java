@@ -26,16 +26,21 @@ public final class Main extends Activity {
     int INK,ACCENT,GRAY,BG,MINT,SUB,LINE,PRIMARY,ON,USER,GOOD,WARN,ALERT;
     boolean dark;
     String filter="";
-    LinearLayout chips;
+    FrameLayout workspace;
+    Sidebar sidebar;
+    final ThreadIndex index=new ThreadIndex();
+    final Runnable inboxTick=()->loadInbox();
+    volatile int inboxEpoch;
+    boolean fetching;
+    String initialQuery="",initialFold="";
     void palette(){
         int night=getResources().getConfiguration().uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK;
         dark=getPreferences(0).getBoolean("dark",night==android.content.res.Configuration.UI_MODE_NIGHT_YES);
-        INK=dark?0xffebeff9:0xff22233e; ACCENT=dark?0xffb1c4ff:0xff414bcb;
-        GRAY=dark?0xffa2aec4:0xff67687a; BG=dark?0xff161b25:0xfffffefa;
-        MINT=dark?0xff283248:0xffeeeffe; SUB=dark?0xff11161f:0xfff6f5f0;
-        LINE=dark?0xff30394b:0xffe9e7e3;PRIMARY=dark?0xffaec2ff:0xff464ed0;
-        ON=dark?0xff131c36:Color.WHITE;USER=dark?0xff2b3a58:0xffe9eafd;
-        GOOD=dark?0xff62e7bb:0xff128461; WARN=dark?0xffffad95:0xffa43728;
+        INK=dark?0xfff6f6f8:0xff121316;ACCENT=dark?0xff67b0ff:0xff0067da;
+        GRAY=dark?0xffa2a4ab:0xff666973;BG=dark?0xff0b0b0d:Color.WHITE;
+        MINT=dark?0xff17293f:0xffe6f1ff;SUB=dark?0xff222327:0xfff1f2f6;
+        LINE=dark?0xff34353b:0xffe1e3ea;PRIMARY=0xff0669da;ON=Color.WHITE;USER=PRIMARY;
+        GOOD=dark?0xff6adfa3:0xff087a49;WARN=dark?0xffff9c83:0xffb0351e;
         ALERT=dark?0xff452b24:0xffffefe9;
         setTheme(dark?android.R.style.Theme_Material_NoActionBar:android.R.style.Theme_Material_Light_NoActionBar);
         getWindow().setStatusBarColor(BG);getWindow().setNavigationBarColor(BG);
@@ -53,23 +58,17 @@ public final class Main extends Activity {
     TextView jump;
     final List<String> rendered=new ArrayList<>();
     final Link.Transcript transcript=new Link.Transcript();
-    String listQuery="";
-    int listY, listLimit=60;
-    boolean listSearching;
     boolean awaitingReceipt;
     volatile Link link;
     ComputerBook computers=ComputerBook.empty();
     final Map<String,Bundle> positions=new HashMap<>();
     Dialog sheet;
-    TextView sheetStatus,sheetTitle;
     boolean saveWarning;
     volatile int generation;
-    String tid="", screen="", last="", version="";
+    String tid="", screen="", version="";
     boolean fastSync;
-    TextView info, send, badge, banner, newChat, deviceName, headline;
-    EditText search;
-    JSONArray threads;
-    int shownLimit=60;
+    TextView info,badge,banner,deviceName,headline;
+    View send,newChat;
     final Map<String,JSONObject> projects=new LinkedHashMap<>();
     String project="", machine="我的电脑", title="";
     enum Connection { CHECKING, ONLINE, OFFLINE, EXPIRED, UPDATE }
@@ -110,116 +109,81 @@ public final class Main extends Activity {
     void gap(LinearLayout l,int h){l.addView(new Space(this),-1,dp(h));}
     void pop(String s){Toast.makeText(this,s,Toast.LENGTH_LONG).show();}
     void reset(String name){
-        generation++; screen=name; last=version=""; polling=false;loaded=false;busy=false;
+        generation++; screen=name; version=""; polling=false;loaded=false;busy=false;
         rendered.clear();transcript.clear();
         ui.removeCallbacks(refresh); ui.removeCallbacks(ping);stopCam(); preview=null;
         root=row(false);root.setBackgroundColor(BG);
-        root.setPadding(dp(17),dp(6),dp(17),dp(12)); setContentView(root);
+        root.setPadding(dp(17),dp(6),dp(17),dp(9));
+        if(connectedPage()){
+            root.setFocusableInTouchMode(true);
+            if(workspace==null){
+                workspace=new FrameLayout(this);
+                sidebar=new Sidebar(this);
+                workspace.addView(sidebar,-1,-1);setContentView(workspace);
+            }
+            if(workspace.getChildCount()>1)workspace.removeViewAt(0);
+            if(sidebar.opened)root.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+            workspace.addView(root,0,new FrameLayout.LayoutParams(-1,-1));
+        }else{
+            sidebar=null;workspace=null;setContentView(root);
+        }
     }
     TextView single(String value,int size,int color,boolean bold){
         TextView t=label(value,size,color,bold);
         t.setSingleLine(true);t.setEllipsize(TextUtils.TruncateAt.END);return t;
     }
     LinearLayout.LayoutParams flex(){return new LinearLayout.LayoutParams(0,-2,1);}
-    View icon(String kind,String desc,View.OnClickListener tap){
-        View icon=new View(this){
-            protected void onDraw(Canvas c){
-                Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);p.setColor(INK);p.setStyle(Paint.Style.STROKE);
-                p.setStrokeWidth(1.8f);p.setStrokeCap(Paint.Cap.ROUND);p.setStrokeJoin(Paint.Join.ROUND);
-                c.translate(getWidth()/2f,getHeight()/2f);c.scale(dp(24)/24f,dp(24)/24f);
-                if(kind.equals("search")){c.drawCircle(-2,-2,6.8f,p);c.drawLine(3,3,8,8,p);}
-                else if(kind.equals("projects")){
-                    Path f=new Path();f.moveTo(-9,-6);f.lineTo(-3,-6);f.lineTo(0,-3);
-                    f.lineTo(9,-3);f.lineTo(9,7);f.lineTo(-9,7);f.close();c.drawPath(f,p);
-                    c.drawLine(1,-7,7,-7,p);
-                }else if(dark){
-                    c.drawCircle(0,0,4,p);
-                    for(int i=0;i<8;i++){c.drawLine(0,7,0,9,p);c.rotate(45);}
-                }else{
-                    Path m=new Path();m.moveTo(-1,-9);m.cubicTo(-14,-6,-9,13,4,8);
-                    m.quadTo(8,6,9,2);m.cubicTo(0,5,-5,-4,-1,-9);c.drawPath(m,p);
-                }
-            }
-        };
-        icon.setContentDescription(desc);icon.setOnClickListener(tap);
-        icon.setLayoutParams(new LinearLayout.LayoutParams(dp(44),dp(48)));return icon;
+    Glyph action(String name,String desc,View.OnClickListener tap){
+        Glyph view=new Glyph(this,name,INK,21,44,desc,tap);box(view,SUB,24);return view;
     }
-    void header(boolean chat){
+    void header(){
         LinearLayout top=row(true);
-        if(chat){
-            TextView back=label("‹",32,INK,false);back.setContentDescription("返回会话列表");
-            back.setOnClickListener(v->back());top.addView(back,dp(40),dp(48));
-        }else{
-            ImageView logo=new ImageView(this);logo.setImageResource(getApplicationInfo().icon);
-            top.addView(logo,dp(29),dp(29));top.addView(new Space(this),dp(9),1);
-        }
-        deviceName=single(machine,16,INK,true);deviceName.setMinHeight(dp(48));
-        deviceName.setGravity(Gravity.CENTER_VERTICAL);deviceName.setOnClickListener(v->connectionMenu());
-        top.addView(deviceName,flex());
-        badge=label("",13,GRAY,true);badge.setMinHeight(dp(48));badge.setGravity(Gravity.CENTER);
-        badge.setOnClickListener(v->connectionMenu());top.addView(badge);root.addView(top);
+        top.setPadding(0,dp(3),0,dp(9));
+        top.addView(action("drawer","打开会话侧栏",v->sidebar.show(Sidebar.Fold.NONE)),dp(44),dp(44));
+        LinearLayout titleArea=row(false);titleArea.setGravity(Gravity.CENTER);
+        LinearLayout line=row(true);line.setGravity(Gravity.CENTER);
+        deviceName=single("",17,INK,true);deviceName.setGravity(Gravity.CENTER);
+        line.addView(deviceName,new LinearLayout.LayoutParams(-2,-2,1));
+        line.addView(new Glyph(this,"chevron",GRAY,14,18,null,null),dp(18),dp(18));
+        titleArea.addView(line,-2,-2);
+        badge=single("",12,GRAY,false);badge.setGravity(Gravity.CENTER);
+        titleArea.addView(badge,-1,-2);titleArea.setMinimumHeight(dp(48));
+        titleArea.setOnClickListener(v->sidebar.show(projects.isEmpty()?Sidebar.Fold.COMPUTERS:Sidebar.Fold.PROJECTS));
+        top.addView(titleArea,flex());
+        newChat=action("compose","新建对话",v->sidebar.create());
+        top.addView(newChat,dp(44),dp(44));root.addView(top);divider(root);
         banner=label("",14,WARN,true);box(banner,ALERT,12);
         banner.setPadding(dp(13),dp(10),dp(13),dp(10));
-        banner.setOnClickListener(v->connectionMenu());root.addView(banner);
-        if(chat){
-            headline=single(title,15,GRAY,true);root.addView(headline);
-        }else{
-            LinearLayout tools=row(true);tools.addView(label("会话",27,INK,true),flex());
-            tools.addView(icon("theme",dark?"浅色模式":"深色模式",v->{
-                getPreferences(0).edit().putBoolean("dark",!dark).apply();
-                rememberList();palette();list();
-            }));
-            tools.addView(icon("search","搜索会话",v->{
-                if(search.getVisibility()==View.VISIBLE){search.setText("");search.setVisibility(View.GONE);}
-                else{search.setVisibility(View.VISIBLE);search.requestFocus();
-                    getSystemService(android.view.inputmethod.InputMethodManager.class).showSoftInput(search,0);}
-            }));
-            tools.addView(icon("projects","切换项目",v->chooseProject(false)));
-            root.addView(tools);gap(root,6);
-            search=new EditText(this);search.setSingleLine(true);search.setTextSize(15);
-            search.setHint("搜索会话或项目");search.setTextColor(INK);search.setHintTextColor(GRAY);
-            box(search,SUB,14);search.setPadding(dp(15),dp(10),dp(15),dp(10));
-            search.addTextChangedListener(new TextWatcher(){
-                public void beforeTextChanged(CharSequence s,int start,int count,int after){}
-                public void onTextChanged(CharSequence s,int start,int before,int count){}
-                public void afterTextChanged(Editable s){shownLimit=60;if(threads!=null)drawThreads();}
-            });
-            search.setVisibility(View.GONE);root.addView(search);
-            HorizontalScrollView strip=new HorizontalScrollView(this);
-            strip.setHorizontalScrollBarEnabled(false);
-            chips=row(true);strip.addView(chips);root.addView(strip);
-            drawChips();gap(root,9);divider(root);
-        }
-        info=label("",13,GRAY,false);root.addView(info);
+        banner.setOnClickListener(v->sidebar.show(online()?Sidebar.Fold.NONE:Sidebar.Fold.COMPUTERS));root.addView(banner);
+        headline=single(title,13,GRAY,false);headline.setGravity(Gravity.CENTER);
+        headline.setPadding(0,dp(13),0,dp(10));root.addView(headline);
+        info=label("",13,GRAY,false);info.setGravity(Gravity.CENTER);root.addView(info);
         scroll=new ScrollView(this);body=row(false);scroll.addView(body);
-        if(chat){
-            FrameLayout viewport=new FrameLayout(this);
-            viewport.addView(scroll,new FrameLayout.LayoutParams(-1,-1));
-            jump=button("↓  最新消息",false,v->scroll.smoothScrollTo(0,body.getHeight()));
-            jump.setTextSize(13);jump.setVisibility(View.GONE);jump.setElevation(dp(3));
-            FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.END);
-            lp.setMargins(0,0,dp(4),dp(6));viewport.addView(jump,lp);
-            root.addView(viewport,new LinearLayout.LayoutParams(-1,0,1));
-            scroll.setOnScrollChangeListener((v,x,y,oldX,oldY)->{
-                if(v==scroll)updateJump();
-            });
-        }else root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        FrameLayout viewport=new FrameLayout(this);
+        viewport.addView(scroll,new FrameLayout.LayoutParams(-1,-1));
+        jump=button("↓  最新消息",false,v->scroll.smoothScrollTo(0,body.getHeight()));
+        jump.setTextSize(13);jump.setVisibility(View.GONE);jump.setElevation(dp(3));
+        FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.END);
+        lp.setMargins(0,0,dp(4),dp(6));viewport.addView(jump,lp);
+        root.addView(viewport,new LinearLayout.LayoutParams(-1,0,1));
+        scroll.setOnScrollChangeListener((v,x,y,oldX,oldY)->{if(v==scroll)updateJump();});
         gap(root,9);
+    }
+    void toggleTheme(){
+        if(sending){pop("正在发送，请稍候");return;}
+        getPreferences(0).edit().putBoolean("dark",!dark).apply();
+        recreate();
+    }
+    void focusDraft(){
+        EditText input=draft;
+        if(input!=null)input.postDelayed(()->{
+            if(input!=draft||!visible||sidebar==null||sidebar.opened)return;
+            input.requestFocus();
+            getSystemService(android.view.inputmethod.InputMethodManager.class).showSoftInput(input,0);
+        },235);
     }
     void divider(LinearLayout parent){
         View line=new View(this);line.setBackgroundColor(LINE);parent.addView(line,-1,dp(1));
-    }
-    void drawChips(){
-        chips.removeAllViews();
-        ArrayList<String> keys=new ArrayList<>(projects.keySet());keys.add(0,"");
-        for(String key:keys){
-            boolean chosen=filter.equals(key);
-            TextView chip=single(key.isEmpty()?"全部":projects.get(key).optString("name"),14,chosen?ON:GRAY,chosen);
-            chip.setMaxWidth(dp(190));chip.setPadding(dp(12),dp(8),dp(12),dp(8));box(chip,chosen?PRIMARY:SUB,11);
-            chip.setOnClickListener(v->selectFilter(key));chips.addView(chip);
-            chips.addView(new Space(this),dp(7),1);
-            if(chosen)chip.post(()->chip.requestRectangleOnScreen(new Rect(0,0,chip.getWidth(),chip.getHeight()),true));
-        }
     }
     public void onCreate(Bundle b){
         super.onCreate(b);palette();
@@ -232,6 +196,8 @@ public final class Main extends Activity {
             if(value.startsWith("LC1|")||getPreferences(0).contains("link"))persist(computers);
             if(b!=null&&computers.active()!=null&&computers.selected.equals(b.getString("pair",""))){
                 try{drafts.restore(b.getString("drafts","[]"));}catch(JSONException invalid){drafts.clear();}
+                initialFold=b.getString("sidebar","");
+                initialQuery=b.getString("search","");
                 Bundle saved=b.getBundle("positions");
                 if(saved!=null)for(String id:computers.entries.keySet()){
                     Bundle pos=saved.getBundle(id);
@@ -283,6 +249,10 @@ public final class Main extends Activity {
         super.onSaveInstanceState(state);
         if(computers.active()==null)return;
         rememberPosition();
+        if(sidebar!=null&&sidebar.opened){
+            state.putString("sidebar",sidebar.fold.name());
+            state.putString("search",sidebar.search.getText().toString());
+        }
         state.putString("pair",computers.selected);
         Bundle saved=new Bundle();
         for(Map.Entry<String,Bundle> item:positions.entrySet())saved.putBundle(item.getKey(),item.getValue());
@@ -295,13 +265,13 @@ public final class Main extends Activity {
         ui.removeCallbacks(refresh);ui.removeCallbacks(ping);
         net.shutdown();heartbeat.shutdownNow();
         net=Executors.newSingleThreadExecutor();heartbeat=Executors.newSingleThreadExecutor();
-        projects.clear();threads=null;project=tid=title=filter=listQuery="";
-        listY=0;listLimit=60;listSearching=false;
+        projects.clear();invalidateIndex();project=tid=title=filter="";
+        if(sidebar!=null)sidebar.clear();
         checking=fastSync=sending=awaitingReceipt=false;
         state=Connection.CHECKING;
         resumeProject=resumeThread=resumeTitle=resumeFilter="";
-        draft=search=null;scroll=null;body=chips=null;
-        receiptNote=jump=send=badge=banner=newChat=deviceName=headline=info=null;
+        draft=null;scroll=null;body=null;
+        send=newChat=null;receiptNote=jump=badge=banner=deviceName=headline=info=null;
     }
     void activate()throws Exception{
         ComputerBook.Entry entry=computers.active();
@@ -314,7 +284,11 @@ public final class Main extends Activity {
             resumeThread=pos.getString("thread","");
             resumeTitle=pos.getString("title","");
         }
-        list();
+        home();
+        if(!initialFold.isEmpty()){
+            sidebar.show(Sidebar.Fold.valueOf(initialFold));sidebar.search.setText(initialQuery);
+            initialFold=initialQuery="";
+        }
     }
     void change(ComputerBook next){
         ComputerBook old=computers;
@@ -334,7 +308,7 @@ public final class Main extends Activity {
             detach();
             try{activate();}catch(Exception failure){loadComputers(null);}
         }else{
-            machine=computers.active().title();paintStatus();
+            machine=computers.active().title();paintStatus();sidebar.refresh(true);
         }
     }
     void requestScan(){
@@ -427,7 +401,6 @@ public final class Main extends Activity {
         button.setEnabled(ready);button.setAlpha(ready?1f:.45f);
     }
     void closeSheet(){
-        sheetStatus=sheetTitle=null;
         if(sheet!=null){sheet.dismiss();sheet=null;}
     }
     LinearLayout sheet(String title){
@@ -436,7 +409,7 @@ public final class Main extends Activity {
         sheet=panel;
         panel.requestWindowFeature(Window.FEATURE_NO_TITLE);
         panel.setCanceledOnTouchOutside(true);
-        panel.setOnDismissListener(d->{if(sheet==panel){sheet=null;sheetStatus=sheetTitle=null;}});
+        panel.setOnDismissListener(d->{if(sheet==panel){sheet=null;}});
         ScrollView viewport=new ScrollView(this){
             protected void onMeasure(int width,int height){
                 int cap=(int)(getResources().getDisplayMetrics().heightPixels*.82f);
@@ -459,61 +432,32 @@ public final class Main extends Activity {
         panel.show();window.setLayout(-1,-2);
         return content;
     }
-    void updateSheetStatus(){
-        String route;
+    String connectionText(){
+        switch(state){
+        case ONLINE:return link.away?"远程":"局域网";
+        case EXPIRED:return "配对失效";
+        case UPDATE:return "版本不兼容";
+        case OFFLINE:return "已断开";
+        default:return "连接中";
+        }
+    }
+    CharSequence statusLabel(String suffix){
+        SpannableString text=new SpannableString("●  "+suffix);
+        text.setSpan(new android.text.style.ForegroundColorSpan(statusColor()),0,1,Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return text;
+    }
+    int statusColor(){return online()?GOOD:state==Connection.CHECKING?GRAY:WARN;}
+    String connectionDetails(){
         if(online()){
             Remote active=link.remote;
             String kind=active!=null&&active.direct()?"自建中转":"远程中转";
-            route=link.away?kind:active==null?"局域网":"局域网 · 已配置"+kind;
-            route+=" · "+link.latency+" ms";
-        }else if(state==Connection.OFFLINE)route="已断开，正在重连";
-        else if(state==Connection.EXPIRED)route="配对已失效";
-        else if(state==Connection.UPDATE)route="请更新电脑端";
-        else route="正在连接…";
-        sheetTitle.setText(machine);
-        sheetStatus.setText(route);
-        sheetStatus.setTextColor(online()?GOOD:state==Connection.CHECKING?GRAY:WARN);
-    }
-    void connectionMenu(){
-        if(!connectedPage())return;
-        LinearLayout content=sheet("我的电脑");
-        ArrayList<ComputerBook.Entry> rows=new ArrayList<>(computers.entries.values());
-        rows.remove(computers.active());rows.add(0,computers.active());
-        for(ComputerBook.Entry entry:rows){
-            boolean current=entry==computers.active();
-            LinearLayout card=row(true);box(card,current?MINT:SUB,15);
-            card.setPadding(dp(14),dp(11),dp(5),dp(11));
-            LinearLayout detail=row(false);
-            LinearLayout line=row(true);
-            TextView name=single(entry.title(),16,INK,true);
-            if(current)sheetTitle=name;
-            line.addView(name,flex());
-            if(current)line.addView(label("  当前",13,ACCENT,true));
-            detail.addView(line);gap(detail,3);
-            if(current){
-                sheetStatus=label("",13,GRAY,false);updateSheetStatus();
-                detail.addView(sheetStatus);
-            }else{
-                detail.addView(single("点按切换  ·  "+entry.shortId(),13,GRAY,false));
-                card.setOnClickListener(v->{closeSheet();change(computers.select(entry.id));});
-            }
-            card.addView(detail,flex());
-            TextView more=label("•••",16,GRAY,true);more.setGravity(Gravity.CENTER);
-            more.setContentDescription("管理 "+entry.title());
-            more.setOnClickListener(v->editComputer(entry.id));
-            card.addView(more,dp(48),dp(48));content.addView(card);gap(content,9);
+            String route=link.away?kind:active==null?"局域网":"局域网 · 已配置"+kind;
+            return route+" · "+link.latency+" ms";
         }
-        if(sending){
-            content.addView(label("正在发送，切换电脑后将保留草稿，切回时核对发送结果。",13,GRAY,false));
-            gap(content,6);
-        }
-        gap(content,6);content.addView(button("＋   扫码添加电脑",true,v->{closeSheet();requestScan();}));
-        gap(content,9);content.addView(button("检查当前连接",false,v->{closeSheet();ping();if(online())refresh();}));
-        try{
-            String versionName=getPackageManager().getPackageInfo(getPackageName(),0).versionName;
-            TextView build=label("轻连 Android  "+versionName,12,GRAY,false);
-            build.setGravity(Gravity.CENTER);gap(content,12);content.addView(build);
-        }catch(PackageManager.NameNotFoundException ignored){}
+        if(state==Connection.OFFLINE)return "电脑连接已断开，正在自动重连";
+        if(state==Connection.EXPIRED)return "配对失效，请在电脑上解除配对后重新扫码";
+        if(state==Connection.UPDATE)return "请更新电脑端，再扫描新的配对码";
+        return "正在连接 "+machine+"…";
     }
     void editComputer(String id){
         ComputerBook.Entry entry=computers.entries.get(id);
@@ -528,7 +472,7 @@ public final class Main extends Activity {
         alias.setText(entry.alias);alias.setSelection(alias.length());content.addView(alias);
         gap(content,16);
         content.addView(button("保存备注",true,v->{
-            change(computers.rename(id,alias.getText().toString()));connectionMenu();
+            change(computers.rename(id,alias.getText().toString()));closeSheet();
         }));gap(content,10);
         TextView forget=button("忘记这台电脑",false,v->confirmRemoval(id));
         forget.setTextColor(WARN);box(forget,ALERT,13);content.addView(forget);
@@ -539,7 +483,7 @@ public final class Main extends Activity {
         content.addView(label(entry.title()+"  ·  "+entry.shortId(),17,INK,true));gap(content,10);
         content.addView(label("仅清除此手机上与这台电脑的配对和草稿。电脑上的对话会保留。若要撤销授权或重新扫码，请在电脑端点「解除配对」。",15,GRAY,false));
         gap(content,18);LinearLayout buttons=row(true);
-        buttons.addView(button("取消",false,v->connectionMenu()),flex());
+        buttons.addView(button("取消",false,v->closeSheet()),flex());
         buttons.addView(new Space(this),dp(10),1);
         TextView forget=button("确认忘记",false,v->{closeSheet();change(computers.remove(id));});
         forget.setTextColor(WARN);box(forget,ALERT,13);buttons.addView(forget,flex());
@@ -548,39 +492,31 @@ public final class Main extends Activity {
     void paintStatus(){
         if(!connectedPage())return;
         boolean chat=screen.equals("chat"),known=projects.containsKey(project);
-        deviceName.setText(machine);
-        deviceName.setContentDescription(machine+"，切换电脑");
-        String text="连接中",alert="";
-        if(online())text=link.away?"远程":"局域网";
-        if(state==Connection.OFFLINE){
-            text="已断开";alert="电脑连接已断开，正在自动重连。点此重试或切换电脑。";
-        }else if(state==Connection.EXPIRED){
-            text="配对失效";alert="电脑已解除配对，请点此扫码添加或切换电脑。";
-        }else if(state==Connection.UPDATE){
-            text="版本不兼容";alert="请更新电脑端，再扫描新的配对码。";
-        }else if(online()&&chat&&!known)alert="该项目已停止共享，请返回会话列表。";
-        badge.setText("●  "+text+"  ▾");
-        if(sheetStatus!=null)updateSheetStatus();
-        badge.setTextColor(online()?GOOD:state==Connection.CHECKING?GRAY:WARN);
+        deviceName.setText(chat&&known?projectName():"轻连");
+        badge.setText(statusLabel(machine+" · "+connectionText()));
+        badge.setTextColor(online()?GRAY:statusColor());
+        String alert=online()?chat&&!known?"项目已停止共享，请从侧栏切换会话":""
+                :state==Connection.CHECKING?"":connectionDetails()+"，点此切换电脑";
         banner.setText(alert);banner.setVisibility(alert.isEmpty()?View.GONE:View.VISIBLE);
+        headline.setVisibility(chat&&known?View.VISIBLE:View.GONE);
+        enable(newChat,online()&&!projects.isEmpty());
+        sidebar.refresh(false);
         if(chat){
-            headline.setVisibility(known?View.VISIBLE:View.GONE);
-            if(known)headline.setText(projectName()+"  ·  "+title);
+            headline.setText(title);
             boolean uncertain=drafts.pending(draftKey())!=null&&!sending;
             receiptNote.setVisibility(uncertain&&known?View.VISIBLE:View.GONE);
             if(uncertain)receiptNote.setText(awaitingReceipt?"正在核对发送结果，消息不会自动重发":"未能确认送达，请先检查会话，避免重复发送");
             enable(send,online()&&known&&!sending&&!busy&&!awaitingReceipt&&(tid.isEmpty()||loaded));
+        }else{
+            body.removeAllViews();gap(body,45);
+            String text=!online()?connectionDetails():projects.isEmpty()?"请在电脑上启用共享项目":
+                    !index.problem.isEmpty()?index.problem:index.loaded?"选择项目开始第一条对话":"正在同步会话…";
+            TextView note=label(text,16,GRAY,false);note.setGravity(Gravity.CENTER);body.addView(note);gap(body,20);
+            if(online()&&!projects.isEmpty()){
+                body.addView(button("新建对话",true,v->sidebar.create()));
+                if(!index.problem.isEmpty())body.addView(button("重试",false,v->loadInbox()));
+            }else body.addView(button("我的电脑",false,v->sidebar.show(Sidebar.Fold.COMPUTERS)));
         }
-        else{
-            enable(newChat,online()&&!projects.isEmpty());
-            if(projects.isEmpty())showEmptyState();
-        }
-    }
-    void showEmptyState(){
-        info.setVisibility(View.VISIBLE);
-        if(online())info.setText("在电脑端开启「在手机端显示」后，会话会出现在这里");
-        else if(state==Connection.CHECKING)info.setText("正在连接 "+machine+"…");
-        else info.setText("点顶部电脑名称可切换或添加电脑");
     }
     void ping(){
         ui.removeCallbacks(ping);
@@ -611,10 +547,15 @@ public final class Main extends Activity {
                     }
                     if(!connectedPage()||!visible)return;
                     boolean resume=!online();
+                    boolean restore=!resumeFilter.isEmpty();
                     if(state==Connection.OFFLINE)pop("电脑已重新连接");
                     state=Connection.ONLINE;machine=computers.active().title();fastSync=data.optInt("syncVersion")>=1;
                     boolean changed=!projects.keySet().equals(next.keySet());
                     projects.clear();projects.putAll(next);
+                    if(changed){
+                        invalidateIndex();
+                        if(!projects.containsKey(filter))filter="";
+                    }
                     if(!resumeFilter.isEmpty()){
                         if(projects.containsKey(resumeFilter))filter=resumeFilter;
                         resumeFilter="";
@@ -624,6 +565,8 @@ public final class Main extends Activity {
                         resumeProject="";
                         if(screen.equals("list")&&projects.containsKey(target)){
                             openChat(target,resumeThread,resumeTitle);
+                            sidebar.refresh(true);
+                            if(sidebar.opened)loadInbox();
                             return;
                         }
                     }
@@ -638,13 +581,14 @@ public final class Main extends Activity {
                             drafts.rejected(checkKey);pop("电脑未接受这条消息，草稿已保留");
                         }
                     }
-                    if(screen.equals("list")&&changed){
-                        if(!projects.containsKey(filter))filter="";
-                        drawChips();reloadList();
-                    }else if(screen.equals("chat")&&!projects.containsKey(project)){
-                        loaded=false;last=version="";body.removeAllViews();rendered.clear();transcript.clear();updateJump();info.setText("");
+                    if(screen.equals("chat")&&!projects.containsKey(project)){
+                        loaded=false;version="";body.removeAllViews();rendered.clear();transcript.clear();updateJump();info.setText("");
                     }else if(resume||changed)refresh();
                     paintStatus();
+                    if(resume||changed||restore){
+                        sidebar.refresh(true);
+                        loadInbox();
+                    }
                     ui.removeCallbacks(ping);ui.postDelayed(ping,4000);
                 });
             }catch(Exception e){
@@ -656,128 +600,91 @@ public final class Main extends Activity {
                     Connection next=code==401?Connection.EXPIRED:code==404?Connection.UPDATE:Connection.OFFLINE;
                     if(state!=next&&next==Connection.OFFLINE)pop("与电脑的连接已断开");
                     if(next==Connection.EXPIRED){
-                        projects.clear();threads=null;body.removeAllViews();rendered.clear();transcript.clear();loaded=false;last=version="";
+                        projects.clear();invalidateIndex();body.removeAllViews();rendered.clear();transcript.clear();loaded=false;version="";
                         if(screen.equals("chat"))updateJump();
-                        if(screen.equals("list"))drawChips();
+                        filter="";
                     }
-                    state=next;paintStatus();ui.removeCallbacks(refresh);
+                    state=next;paintStatus();sidebar.refresh(true);ui.removeCallbacks(refresh);
                     if(next==Connection.OFFLINE)ui.postDelayed(ping,4000);
                 });
             }
         });
     }
-    void selectFilter(String key){
-        if(!key.isEmpty()&&!projects.containsKey(key)){pop("该项目已停止共享");return;}
-        listY=0;listLimit=60;
-        filter=key; drawChips();scroll.scrollTo(0,0);reloadList();
+    void home(){
+        reset("list");header();paintStatus();ui.post(ping);
     }
-    void chooseProject(boolean create){
-        if(projects.isEmpty()){pop("请先在电脑端启用项目");return;}
-        List<String> keys=new ArrayList<>(projects.keySet());
-        if(!create)keys.add(0,"");
-        String[] names=new String[keys.size()];
-        for(int i=0;i<names.length;i++){
-            JSONObject p=projects.get(keys.get(i));
-            boolean hasDraft=create&&drafts.get(computers.active().draftKey(keys.get(i),""))!=null;
-            names[i]=p==null?"全部":p.optString("name")+(hasDraft?"  ·  草稿":p.optBoolean("busy")?"  ·  回复中":"");
+    void invalidateIndex(){
+        inboxEpoch++;fetching=false;index.clear();ui.removeCallbacks(inboxTick);
+    }
+    void loadInbox(){
+        ui.removeCallbacks(inboxTick);
+        if(!visible||!online()||projects.isEmpty()||fetching||sidebar==null||
+                !(sidebar.opened||screen.equals("list")))return;
+        fetching=true;
+        final Link current=link;
+        final int epoch=inboxEpoch;
+        final ArrayList<String> keys=new ArrayList<>(projects.keySet());
+        final String known=index.version;
+        final boolean fast=fastSync;
+        net.execute(()->{
+            try{
+                JSONObject reply=current.refresh("",null,keys,known,"",fast,()->current==link&&epoch==inboxEpoch);
+                ui.post(()->finishInbox(current,epoch,reply));
+            }catch(Exception e){ui.post(()->finishInbox(current,epoch,null));}
+        });
+    }
+    void finishInbox(Link current,int epoch,JSONObject reply){
+        if(current!=link||epoch!=inboxEpoch||sidebar==null)return;
+        fetching=false;
+        if(!visible||!online())return;
+        boolean hadError=!index.problem.isEmpty();
+        if(reply==null)index.problem="读取会话失败，正在重试";
+        else if(!reply.optBoolean("unchanged")){
+            try{index.update(reply,projects.keySet());}
+            catch(JSONException e){index.version="";index.problem="读取会话失败，正在重试";}
+        }else if(index.loaded)index.problem="";
+        if(screen.equals("list")){
+            JSONObject target=index.resume(computers.active());
+            if(target!=null){
+                openChat(target.optString("projectId"),target.optString("id"),target.optString("title","新对话"));
+            }else paintStatus();
         }
-        dialog().setTitle(create?"选择新对话所属项目":"切换项目")
-            .setSingleChoiceItems(names,create?-1:keys.indexOf(filter),(dialog,i)->{
-                dialog.dismiss();
-                if(create)openChat(keys.get(i),"","新对话");else selectFilter(keys.get(i));
-            }).setNegativeButton("取消",null).show();
+        if(hadError||reply==null||!reply.optBoolean("unchanged"))sidebar.refresh(true);
+        if(sidebar.opened||screen.equals("list"))ui.postDelayed(inboxTick,6000);
     }
-    void rememberList(){
-        listQuery=search.getText().toString();listSearching=search.getVisibility()==View.VISIBLE;
-        listY=scroll.getScrollY();listLimit=shownLimit;
+    void rememberThread(){
+        ComputerBook next=computers.remember(project,tid);
+        if(next!=computers)persist(next);
     }
     void openChat(String key,String id,String name){
         if(!projects.containsKey(key)){pop("该项目已停止共享");return;}
-        if(screen.equals("list"))rememberList();
-        project=key;chat(id,name);
-    }
-    void list(){
-        if(!projects.containsKey(filter))filter="";
-        threads=null;reset("list");header(false);
-        if(listSearching){
-            search.setVisibility(View.VISIBLE);
-            search.setText(listQuery);search.setSelection(search.length());
-        }
-        newChat=button("＋   新建对话",true,v->{
-            if(!filter.isEmpty())openChat(filter,"","新对话");
-            else if(projects.size()==1)openChat(projects.keySet().iterator().next(),"","新对话");
-            else chooseProject(true);
-        });
-        root.addView(newChat);paintStatus();reloadList();ui.postDelayed(ping,online()?4000:0);
-    }
-    void reloadList(){
-        generation++;polling=false;threads=null;shownLimit=listLimit;last=version="";body.removeAllViews();
-        if(projects.isEmpty())showEmptyState();
-        else{info.setVisibility(View.VISIBLE);info.setText("正在同步会话…");}
-        refresh();
-    }
-    void drawThreads(){
-        String term=search.getText().toString().trim().toLowerCase(Locale.ROOT);
-        body.removeAllViews();
-        int count=0;
-        for(int i=0;i<threads.length();i++){
-            JSONObject item=threads.optJSONObject(i);
-            String key=item.optString("projectId");
-            if(!projects.containsKey(key))continue;
-            String id=item.optString("id"),name=item.optString("title","新对话"),pname=projects.get(key).optString("name");
-            String summary=item.optString("preview").replace('\n',' ').trim();
-            if(!(name+" "+pname+" "+summary).toLowerCase(Locale.ROOT).contains(term))continue;
-            count++;
-            if(count>shownLimit){
-                body.addView(button("显示更多会话",false,v->{shownLimit+=60;drawThreads();}));
-                break;
-            }
-            LinearLayout card=row(true);card.setPadding(0,dp(14),0,dp(14));
-            String mark=pname.isEmpty()?"#":pname.substring(0,pname.offsetByCodePoints(0,1));
-            TextView tile=label(mark,17,ACCENT,true);tile.setGravity(Gravity.CENTER);box(tile,MINT,13);
-            card.addView(tile,dp(43),dp(43));card.addView(new Space(this),dp(12),1);
-            LinearLayout data=row(false),head=row(true);
-            head.addView(single(name,16,INK,true),flex());
-            long timestamp=item.optLong("updated")*1000;
-            String date=android.text.format.DateFormat.format(android.text.format.DateUtils.isToday(timestamp)?"HH:mm":"MM-dd",timestamp).toString();
-            head.addView(label("  "+date,12,GRAY,false));data.addView(head);gap(data,5);
-            LinearLayout meta=row(true);
-            TextView pnameLabel=single(pname,13,ACCENT,false);pnameLabel.setMaxWidth(dp(110));meta.addView(pnameLabel);
-            String saved=drafts.get(computers.active().draftKey(key,id));
-            String detail=item.optBoolean("busy")?"正在回复…":saved!=null?"草稿  "+saved:
-                    summary.isEmpty()||summary.equals(name)?"Codex 对话":summary;
-            meta.addView(single("  ·  "+detail,14,GRAY,false),flex());
-            data.addView(meta);card.addView(data,flex());
-            card.setOnClickListener(v->openChat(key,id,name));body.addView(card);divider(body);
-        }
-        if(listY>0){
-            int g=generation,y=listY;listY=0;
-            scroll.post(()->{if(g==generation)scroll.scrollTo(0,y);});
-        }
-        info.setText("");info.setVisibility(View.GONE);
-        if(count==0){
-            gap(body,24);TextView msg=label(term.isEmpty()?"还没有会话\n点击下方按钮发起第一条对话":"没有匹配的会话",15,GRAY,false);
-            msg.setGravity(Gravity.CENTER);body.addView(msg);
-        }
-    }
-    void chat(String id,String name){
-        tid=id;title=name;reset("chat");header(true);
+        project=key;tid=id;title=name;
+        reset("chat");header();
         awaitingReceipt=drafts.pending(draftKey())!=null;
         receiptNote=label("",13,WARN,false);
         receiptNote.setPadding(0,dp(5),0,dp(6));root.addView(receiptNote);
-        LinearLayout compose=row(true);draft=new EditText(this);
-        draft.setHint("发消息给 Codex");draft.setTextSize(16);draft.setMaxLines(5);draft.setTextColor(INK);draft.setHintTextColor(GRAY);
-        draft.setPadding(dp(13),dp(11),dp(13),dp(11));box(draft,SUB,16);((GradientDrawable)draft.getBackground()).setStroke(dp(1),LINE);
+        LinearLayout compose=row(true);
+        compose.addView(action("plus","选择项目新建",v->sidebar.show(Sidebar.Fold.CREATE)),dp(44),dp(44));
+        compose.addView(new Space(this),dp(8),1);
+        LinearLayout field=row(true);box(field,dark?0xff1d1d20:BG,24);
+        ((GradientDrawable)field.getBackground()).setStroke(Math.max(1,dp(1)),LINE);
+        field.setPadding(dp(13),dp(3),dp(5),dp(3));
+        draft=new EditText(this);draft.setBackground(null);draft.setTextColor(INK);
+        draft.setHint("给 Codex 发消息");draft.setHintTextColor(GRAY);draft.setTextSize(16);draft.setMaxLines(5);
+        draft.setMinHeight(dp(42));draft.setPadding(0,dp(6),dp(4),dp(6));
         draft.setText(drafts.get(draftKey()));draft.setSelection(draft.length());
-        compose.addView(draft,new LinearLayout.LayoutParams(0,-2,1));
-        compose.addView(new Space(this),dp(9),1);
-        send=button("↑",true,v->send());send.setContentDescription("发送");send.setTextSize(21);
-        send.setPadding(0,0,0,0);compose.addView(send,dp(48),dp(48));root.addView(compose);
-        TextView hint=label("代码只读 · 可对话",12,GRAY,false);hint.setGravity(Gravity.CENTER);gap(root,5);root.addView(hint);
-        info.setText(id.isEmpty()?"新会话将保存在此项目":"正在读取会话…");
+        field.addView(draft,flex());
+        send=new Glyph(this,"send",19,ON,36,"发送",v->send());box(send,PRIMARY,19);
+        field.addView(send,dp(36),dp(36));
+        compose.addView(field,flex());root.addView(compose);
+        TextView hint=label("代码只读",12,GRAY,false);hint.setGravity(Gravity.CENTER);gap(root,5);root.addView(hint);
+        if(id.isEmpty()){
+            TextView intro=label("在"+projectName()+"中开始",19,INK,true);intro.setGravity(Gravity.CENTER);
+            gap(body,75);body.addView(intro);gap(body,9);
+            TextView note=label("本次对话保存在"+machine,14,GRAY,false);note.setGravity(Gravity.CENTER);body.addView(note);
+        }else info.setText("正在读取会话…");
         paintStatus();refresh();ping();
     }
-
     void copyText(String text){
         if(text.isEmpty())return;
         if(text.length()>180000){pop("内容较长，请长按选择需要的部分");return;}
@@ -792,6 +699,19 @@ public final class Main extends Activity {
         copy.setPadding(dp(9),0,dp(9),0);copy.setOnClickListener(v->copyText(text));
         return copy;
     }
+    private static final java.util.regex.Pattern CODE_TOKENS=java.util.regex.Pattern.compile(
+            "\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|\\b(?:true|false|null|return|class|const|let|def|import|if|else|new|public|final|void)\\b");
+    CharSequence highlighted(String raw){
+        if(raw.length()>16000)return raw;
+        SpannableString code=new SpannableString(raw);
+        java.util.regex.Matcher parts=CODE_TOKENS.matcher(raw);
+        for(int i=0;i<400&&parts.find();i++){
+            char c=raw.charAt(parts.start());
+            int color=c=='"'||c=='\''?(dark?0xff87dfcf:0xff087856):(dark?0xffd9a6fc:0xff9539a9);
+            code.setSpan(new android.text.style.ForegroundColorSpan(color),parts.start(),parts.end(),Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+        return code;
+    }
     View codeBlock(ReplyParts.Part part){
         LinearLayout block=row(false);box(block,SUB,12);
         ((GradientDrawable)block.getBackground()).setStroke(dp(1),LINE);
@@ -802,7 +722,7 @@ public final class Main extends Activity {
         header.addView(wrap,dp(54),dp(40));header.addView(copyButton("复制",part.text));
         block.addView(header);divider(block);
         HorizontalScrollView pan=new HorizontalScrollView(this);
-        TextView code=label(part.text,14,INK,false);code.setTypeface(Typeface.MONOSPACE);
+        TextView code=label("",14,INK,false);code.setTypeface(Typeface.MONOSPACE);code.setText(highlighted(part.text));
         code.setTextIsSelectable(true);code.setLineSpacing(dp(4),1f);
         code.setPadding(dp(13),dp(12),dp(13),dp(13));
         pan.addView(code);block.addView(pan,new LinearLayout.LayoutParams(-1,-2));
@@ -822,12 +742,17 @@ public final class Main extends Activity {
         String raw=line.getString("text");
         LinearLayout cell=row(false);
         if(me){
-            TextView text=label(raw,16,INK,false);text.setTextIsSelectable(true);
-            text.setPadding(dp(14),dp(12),dp(14),dp(12));box(text,USER,16);
+            TextView text=label(raw,16,ON,false);text.setTextIsSelectable(true);text.setLineSpacing(dp(5),1f);
+            text.setPadding(dp(14),dp(12),dp(14),dp(12));box(text,USER,21);
+            float r=dp(21),tail=dp(6);
+            ((GradientDrawable)text.getBackground()).setCornerRadii(new float[]{r,r,r,r,tail,tail,r,r});
             LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-2,-2);
             lp.gravity=Gravity.END;lp.setMargins(dp(28),0,0,0);cell.addView(text,lp);
         }else{
-            LinearLayout byline=row(true);byline.addView(label("Codex",14,ACCENT,true),flex());
+            LinearLayout byline=row(true);
+            Glyph mark=new Glyph(this,"code",17,BG,27,null,null);box(mark,INK,9);
+            byline.addView(mark,dp(27),dp(27));byline.addView(new Space(this),dp(8),1);
+            byline.addView(label("Codex",15,INK,true),flex());
             byline.addView(copyButton("复制全文",raw));cell.addView(byline);
             boolean first=true;
             for(ReplyParts.Part part:ReplyParts.parse(raw)){
@@ -849,6 +774,7 @@ public final class Main extends Activity {
         JSONArray lines=transcript.apply(result);busy=result.optBoolean("busy");
         String err=result.optString("error","");
         info.setText(!err.isEmpty()?err:busy?"Codex 正在回复…":"");
+        if(!loaded&&err.isEmpty())rememberThread();
         loaded=true;paintStatus();
         boolean bottom=rendered.isEmpty()||body.getHeight()-scroll.getHeight()-scroll.getScrollY()<dp(80);
         // Keep unchanged views, including selected text and the user's code wrapping choices.
@@ -873,40 +799,26 @@ public final class Main extends Activity {
     }
     void refresh(){
         ui.removeCallbacks(refresh);
-        boolean chat=screen.equals("chat");
-        if(!visible||!online()||(chat?!projects.containsKey(project):projects.isEmpty())||polling||sending||!connectedPage()||(chat&&tid.isEmpty()))return;
+        if(!visible||!online()||!screen.equals("chat")||!projects.containsKey(project)||polling||sending||tid.isEmpty())return;
         int g=generation;String id=tid,key=project,known=version;Link server=link;polling=true;
         boolean fast=fastSync;String prefix=transcript.prefix;
-        List<String> targets=filter.isEmpty()?new ArrayList<>(projects.keySet()):Collections.singletonList(filter);
         net.execute(()->{
             try{
-                JSONObject result=server.refresh(key,chat?id:null,targets,known,prefix,fast,()->g==generation);
+                JSONObject result=server.refresh(key,id,Collections.emptyList(),known,prefix,fast,()->g==generation);
                 ui.post(()->{
                     if(g!=generation)return;
                     polling=false;
                     if(!sending){
                         if(result.optBoolean("unchanged")){
-                            if(visible&&online())ui.postDelayed(refresh,refreshDelay(chat));
+                            if(visible&&online())ui.postDelayed(refresh,refreshDelay());
                             return;
                         }
                         try{
-                            if(chat){
-                                if(!projects.containsKey(key))return;
-                                showChat(result);
-                            }else{
-                                JSONArray rows=result.getJSONArray("threads");
-                                if(!last.equals(rows.toString())){
-                                    last=rows.toString();threads=rows;drawThreads();
-                                }
-                                if(result.optInt("failed")>0){
-                                    info.setVisibility(View.VISIBLE);info.setText("部分项目暂未同步，稍后自动重试");
-                                }else{
-                                    info.setVisibility(View.GONE);
-                                }
-                            }
+                            if(!projects.containsKey(key))return;
+                            showChat(result);
                             version=result.optString("version","");
                         }catch(Exception e){version="";info.setVisibility(View.VISIBLE);info.setText("读取会话失败");}
-                        if(visible&&online())ui.postDelayed(refresh,refreshDelay(chat));
+                        if(visible&&online())ui.postDelayed(refresh,refreshDelay());
                     }
                 });
             }catch(Exception e){ui.post(()->{
@@ -919,8 +831,7 @@ public final class Main extends Activity {
             });}
         });
     }
-    int refreshDelay(boolean chat){
-        if(!chat)return 6000;
+    int refreshDelay(){
         return fastSync&&busy?900:2000;
     }
     void send(){
@@ -966,17 +877,15 @@ public final class Main extends Activity {
         String keep=drafts.delivered(draftKey(),computers.active().draftKey(project,next),draft.getText().toString());
         sending=false;awaitingReceipt=false;busy=true;
         draft.setText(keep);draft.setSelection(draft.length());draft.setEnabled(true);
-        if(tid.isEmpty())title="新对话";
-        tid=next;version="";info.setText("已发送，等待回复…");
+        if(tid.isEmpty()){title="新对话";body.removeAllViews();}
+        tid=next;rememberThread();version="";info.setText("已发送，等待回复…");
         if(recovered)pop("已确认电脑收到消息");
-        paintStatus();refresh();
+        paintStatus();refresh();sidebar.refresh(true);
     }
     void back(){
-        if(sending){pop("请等待发送结果");return;}
-        if(screen.equals("chat")){
-            saveDraft();
-            list();
-        }else if(screen.equals("scan"))cancelScan();
+        if(sidebar!=null&&sidebar.opened){sidebar.back();return;}
+        if(connectedPage()){rememberPosition();moveTaskToBack(true);}
+        else if(screen.equals("scan"))cancelScan();
         else if(!screen.equals("pair"))finish();
     }
     public void onBackPressed(){back();}
@@ -988,7 +897,7 @@ public final class Main extends Activity {
         }
     }
     protected void onPause(){
-        visible=false;ui.removeCallbacks(refresh);ui.removeCallbacks(ping);stopCam();
+        visible=false;ui.removeCallbacks(inboxTick);ui.removeCallbacks(refresh);ui.removeCallbacks(ping);stopCam();
         if(connectedPage()&&online()){
             Link current=link;
             heartbeat.execute(()->{
@@ -998,5 +907,5 @@ public final class Main extends Activity {
         }
         super.onPause();
     }
-    protected void onDestroy(){closeSheet();generation++;link=null;net.shutdownNow();heartbeat.shutdownNow();super.onDestroy();}
+    protected void onDestroy(){closeSheet();generation++;link=null;ui.removeCallbacksAndMessages(null);net.shutdownNow();heartbeat.shutdownNow();super.onDestroy();}
 }

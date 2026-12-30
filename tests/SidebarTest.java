@@ -1,0 +1,120 @@
+package local.lightlink;
+
+import android.os.Looper;
+import android.view.*;
+import android.widget.*;
+import org.json.*;
+import org.junit.*;
+import org.junit.runner.RunWith;
+import org.robolectric.*;
+import org.robolectric.annotation.Config;
+import java.time.Duration;
+import static org.junit.Assert.*;
+import static org.robolectric.Shadows.shadowOf;
+
+/** JVM-only Android view tests. Fixtures never make network calls or load real pairings. */
+@RunWith(RobolectricTestRunner.class)
+@Config(manifest=Config.NONE,sdk=34,qualifiers="w375dp-h728dp-mdpi")
+public class SidebarTest {
+    Main a;
+    Sidebar s;
+    void settle(){shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(350));}
+    @Before public void setUp()throws Exception{
+        a=Robolectric.buildActivity(Main.class).setup().get();
+        a.visible=false;
+        a.link=new Link("LC1|192.168.1.10|1234|"+"a".repeat(64)+"|"+"x".repeat(43));
+        a.computers=ComputerBook.empty().add(a.link);
+        a.machine="书房电脑";
+        a.home();
+        a.state=Main.Connection.ONLINE;
+        a.projects.put("a",new JSONObject().put("name","轻连"));
+        a.projects.put("b",new JSONObject().put("name","商城后台"));
+        JSONArray rows=new JSONArray();
+        rows.put(new JSONObject().put("projectId","a").put("id","1").put("title","熄屏"));
+        rows.put(new JSONObject().put("projectId","b").put("id","1").put("title","订单"));
+        a.index.update(new JSONObject().put("threads",rows),a.projects.keySet());
+        a.openChat("a","1","熄屏");a.draft.setText("原来的草稿");
+        s=a.sidebar;s.show(Sidebar.Fold.NONE);settle();
+    }
+    @Test public void filterKeepsDrawerAndChat(){
+        assertTrue(s.panel.getWidth()>270);
+        assertTrue(s.list.getHeight()>300);
+        ((View)s.scope.getParent()).performClick();settle();
+        assertEquals(Sidebar.Fold.PROJECTS,s.fold);
+        assertTrue(s.top.getHeight()>100);
+        s.top.choices.getChildAt(2).performClick();settle();
+        assertTrue(s.opened);assertSame(s,a.sidebar);assertNull(a.sheet);
+        assertEquals(View.GONE,s.top.getVisibility());
+        assertEquals("b",a.filter);assertEquals("a",a.project);
+        assertEquals("商城后台",s.scope.getText().toString());
+        assertEquals(2,s.results.getChildCount());
+        s.results.getChildAt(1).performClick();settle();
+        assertFalse(s.opened);assertEquals("b",a.project);assertEquals("1",a.tid);
+        assertEquals("",a.draft.getText().toString());
+        s.show(Sidebar.Fold.PROJECTS);settle();
+        s.top.choices.getChildAt(0).performClick();settle();
+        s.results.getChildAt(1).performClick();settle();
+        assertEquals("原来的草稿",a.draft.getText().toString());
+    }
+
+    @Test public void backAndSearchKeepTheOriginalConversation(){
+        s.search.setText("订单");settle();
+        assertEquals(2,s.results.getChildCount());
+        s.expand(Sidebar.Fold.PROJECTS);settle();
+        a.back();settle();
+        assertEquals(Sidebar.Fold.NONE,s.fold);assertTrue(s.opened);
+        assertEquals("订单",s.search.getText().toString());
+        s.expand(Sidebar.Fold.COMPUTERS);settle();
+        assertTrue(s.bottom.getHeight()>80);
+        assertSame(s,a.sidebar);assertNull(a.sheet);
+        a.back();settle();a.back();settle();
+        assertFalse(s.opened);assertEquals("原来的草稿",a.draft.getText().toString());
+    }
+    @Test public void createFromScopeAndRestoreDraft(){
+        s.expand(Sidebar.Fold.PROJECTS);s.pick("b");settle();
+        s.compose.performClick();settle();
+        assertEquals("b",a.project);assertTrue(a.tid.isEmpty());
+        assertFalse(s.opened);assertEquals("",a.draft.getText().toString());
+        a.draft.setText("项目内的草稿");
+        s.show(Sidebar.Fold.CREATE);settle();
+        assertEquals(2,s.top.choices.getChildCount());
+        s.top.choices.getChildAt(0).performClick();settle();
+        assertEquals("a",a.project);assertEquals("",a.draft.getText().toString());
+        s.show(Sidebar.Fold.CREATE);settle();
+        s.top.choices.getChildAt(1).performClick();settle();
+        assertEquals("项目内的草稿",a.draft.getText().toString());
+    }
+    @Test public void staleInboxCannotReplaceNewIndex()throws Exception{
+        int old=a.inboxEpoch;
+        a.invalidateIndex();
+        a.finishInbox(a.link,old,new JSONObject().put("threads",new JSONArray()));
+        assertFalse(a.index.loaded);
+        a.state=Main.Connection.OFFLINE;a.paintStatus();s.refresh(true);settle();
+        assertFalse(a.send.isEnabled());assertFalse(s.compose.isEnabled());
+        s.results.getChildAt(1).performClick();settle();
+        assertEquals(Sidebar.Fold.COMPUTERS,s.fold);assertTrue(s.opened);assertNull(a.sheet);
+    }
+
+    @Test @Config(qualifiers="w320dp-h568dp-night-mdpi")
+    public void compactDarkLayoutHasRoomForChatAndSelectors()throws Exception{
+        assertTrue(a.dark);
+        for(int i=0;i<12;i++)a.projects.put("key"+i,new JSONObject().put("name","项目"+i));
+        s.expand(Sidebar.Fold.PROJECTS);settle();
+        assertTrue(s.top.getHeight()>0&&s.top.getHeight()<=s.getHeight()*2/5);
+        assertTrue(s.list.getHeight()>65);
+        assertTrue(s.top.canScrollVertically(1));
+        s.back();settle();
+        s.hide();settle();
+        assertTrue(a.draft.getWidth()>120);
+        assertTrue(a.send.getWidth()>30);
+        String snippet="status.put(\"background\", true);";
+        assertEquals(snippet,a.highlighted(snippet).toString());
+        a.computers=a.computers.remember("a","1");
+        JSONArray lines=new JSONArray().put(new JSONObject().put("role","me").put("text","测试"))
+            .put(new JSONObject().put("role","codex").put("text","代码\n~~~java\n"+snippet+"\n~~~"));
+        a.showChat(new JSONObject().put("messages",lines));settle();
+        assertEquals(2,a.body.getChildCount());
+        assertTrue(a.send.isEnabled());
+        assertTrue(a.scroll.getHeight()>200);
+    }
+}
