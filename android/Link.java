@@ -16,13 +16,23 @@ import java.util.function.BooleanSupplier;
 import java.util.concurrent.CancellationException;
 
 final class Link {
-    final String endpoint;
+    volatile String endpoint;
+    volatile Remote remote;
+    volatile boolean away;
+    private String settings="";
+    private long probeAt;
+    volatile long latency;
     final String token;
     final String pin;
     final SSLContext context;
 
     Link(String payload) throws Exception {
-        String[] fields=payload.split("\\|");
+        String[] saved=payload.split("\n",2);
+        if(saved.length==2){
+            settings=saved[1];
+            remote=new Remote(new JSONObject(settings));
+        }
+        String[] fields=saved[0].split("\\|");
         if (fields.length!=5 || !fields[0].equals("LC1") || !fields[1].matches("[0-9.]+")
                 || !fields[2].matches("[0-9]{1,5}") || !fields[3].matches("[a-f0-9]{64}")
                 || !fields[4].matches("[a-zA-Z0-9_-]{32,64}")
@@ -32,9 +42,14 @@ final class Link {
         endpoint="https://"+fields[1]+":"+fields[2];
         pin=fields[3];
         token=fields[4];
+        context=pinnedTLS(pin);
+    }
+
+    static SSLContext pinnedTLS(String pin)throws Exception{
+        if(!pin.matches("[0-9a-f]{64}"))throw new IOException("服务器证书指纹无效");
         byte[] expected=new byte[32];
         for(int i=0;i<32;i++) expected[i]=(byte)Integer.parseInt(pin.substring(i*2,i*2+2),16);
-        context=SSLContext.getInstance("TLS");
+        SSLContext context=SSLContext.getInstance("TLS");
         context.init(null,new TrustManager[]{new X509TrustManager() {
             public X509Certificate[] getAcceptedIssuers(){return new X509Certificate[0];}
             public void checkClientTrusted(X509Certificate[] c,String auth) throws CertificateException {
@@ -49,14 +64,77 @@ final class Link {
                 } catch(NoSuchAlgorithmException e){throw new CertificateException(e);}
             }
         }},null);
+        return context;
+    }
+
+    String snapshot(){
+        return "LC1|"+endpoint.substring(8).replace(':','|')+"|"+pin+"|"+token
+                +(settings.isEmpty()?"":"\n"+settings);
     }
 
     JSONObject post(String method,JSONObject data) throws Exception {
+        Remote active=remote;
+        if(!method.equals("status")){
+            if(away && active!=null && !method.equals("pair"))return active.post(method,data,token);
+            return local(method,data);
+        }
+        // The desktop checks this capability on every status, including relay-only
+        // heartbeats that skip the periodic LAN probe.
+        data.put("directRelay",true);
+        long start=System.nanoTime();
+        if(!away || active==null || start>=probeAt){
+            JSONObject status=null;
+            try{
+                status=local(method,data);
+            }catch(Rejected rejected){throw rejected;}
+            catch(IOException unavailable){
+                if(active==null)throw unavailable;
+                probeAt=System.nanoTime()+30000000000L;
+            }
+            if(status!=null){
+                away=false;
+                latency=(System.nanoTime()-start)/1000000L;
+                JSONObject config=status.optJSONObject("remote");
+                String next=config==null?"":config.toString();
+                if(!next.equals(settings)){
+                    remote=config==null?null:new Remote(config);
+                    settings=next;
+                }
+                return status;
+            }
+        }
+        start=System.nanoTime();
+        JSONObject result;
+        try{result=active.post(method,data,token);}
+        catch(Exception failed){probeAt=0;throw failed;}
+        away=true;
+        latency=(System.nanoTime()-start)/1000000L;
+        String ip=result.optString("lan");
+        if(ip.matches("[0-9.]+") && InetAddress.getByName(ip).isSiteLocalAddress()){
+            String next="https://"+ip+endpoint.substring(endpoint.lastIndexOf(':'));
+            if(!next.equals(endpoint)){endpoint=next;probeAt=0;}
+        }
+        return result;
+    }
+
+    JSONObject local(String method,JSONObject data) throws Exception {
         HttpsURLConnection conn=(HttpsURLConnection)new URL(endpoint+"/"+method).openConnection(Proxy.NO_PROXY);
         conn.setSSLSocketFactory(context.getSocketFactory());
+        // The authenticated relay may report a changed DHCP address. The QR fingerprint
+        // remains mandatory even if that address differs from the original certificate SAN.
+        final String host=conn.getURL().getHost();
+        conn.setHostnameVerifier((name,session)->{
+            try{
+                if(!host.equals(name))return false;
+                byte[] hash=MessageDigest.getInstance("SHA-256").digest(session.getPeerCertificates()[0].getEncoded());
+                for(int i=0;i<hash.length;i++)
+                    if((hash[i]&255)!=Integer.parseInt(pin.substring(2*i,2*i+2),16))return false;
+                return true;
+            }catch(Exception e){return false;}
+        });
         conn.setInstanceFollowRedirects(false);
         boolean ping=method.equals("status");
-        conn.setConnectTimeout(ping?2500:6000);
+        conn.setConnectTimeout(ping?(remote==null?2500:1400):6000);
         conn.setReadTimeout(ping?3000:50000);
         conn.setRequestMethod("POST");
         conn.setRequestProperty("Authorization","Bearer "+token);

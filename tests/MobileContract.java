@@ -39,11 +39,50 @@ public final class MobileContract {
         restored.clear();check(restored.snapshot().equals("[]"),"different pairing");
         System.out.println("PASS drafts: restoration, separation, late acknowledgements, size bound, clear");
     }
+    static String repeat(char c,int n){
+        char[] chars=new char[n];Arrays.fill(chars,c);return new String(chars);
+    }
+    static void testComputers()throws Exception{
+        String first="LC1|192.168.1.10|3456|"+repeat('a',64)+"|"+repeat('x',43);
+        JSONObject config=new JSONObject().put("origin","https://203.0.113.5").put("pin",repeat('b',64))
+                .put("request",repeat('c',64)).put("reply",repeat('d',64)).put("ticket",repeat('e',43));
+        Link home=new Link(first+"\n"+config);
+        Link work=new Link(first.replace(repeat('a',64),repeat('f',64)).replace('x','y'));
+        ComputerBook book=ComputerBook.load(home.snapshot(),"old");
+        check(book.selected.equals("old"),"legacy id");
+        book=book.sync(home,"DESKTOP").rename("old"," 家里 ").add(work).sync(work,"DESKTOP");
+        String other=book.selected;
+        ComputerBook restored=ComputerBook.load(book.snapshot(),"");
+        check(restored.entries.size()==2&&restored.selected.equals(other),"selection lost");
+        check(restored.sync(home,"late")==restored,"late status changed another PC");
+        check(new Link(restored.active().saved).remote==null,"unexpected relay");
+        ComputerBook previous=restored.select("old");
+        check(previous.active().title().equals("家里"),"lost alias");
+        check(new Link(previous.active().saved).remote.direct(),"lost relay on upgrade");
+        check(previous.active().saved.equals(home.snapshot()),"changed credential");
+        DraftBook drafts=new DraftBook();
+        String a=previous.active().draftKey("p",""),b=restored.active().draftKey("p","");
+        drafts.begin(a,"first");drafts.put(b,"second");
+        drafts.restore(drafts.snapshot());
+        check(drafts.pending(b)==null&&drafts.pending(a)!=null&&"second".equals(drafts.get(b)),"crossed drafts");
+        drafts.forget("old");
+        check(drafts.pending(a)==null&&drafts.get(a)==null&&"second".equals(drafts.get(b)),"forget isolation");
+        ComputerBook paired=restored.add(new Link(first.replace('x','z')));
+        check(paired.entries.size()==2&&!paired.entries.containsKey("old")&&paired.active().title().equals("家里"),"duplicate PC");
+        check(paired.rename(paired.selected,"").active().title().equals("DESKTOP"),"clear alias");
+        check(paired.remove(other).selected.equals(paired.selected),"forgot inactive PC");
+        paired=paired.remove(paired.selected);
+        check(paired.selected.equals(other),"removed active PC");
+        check(ComputerBook.load(paired.remove(other).snapshot(),"").active()==null,"empty list");
+        try{ComputerBook.load("{\"format\":2}","");throw new AssertionError("unknown format");}
+        catch(JSONException expected){}
+        System.out.println("PASS computers: migration, relay, same LAN address and name, drafts, rename, re-pair and forget");
+    }
     static JSONObject status(Link client,String key,String id)throws Exception{
         return client.post("status",new JSONObject().put("projectId",key).put("requestId",id));
     }
     public static void main(String[] args)throws Exception{
-        testDrafts();
+        testDrafts();testComputers();
         if(args.length==0)return;
         BufferedReader input=new BufferedReader(new InputStreamReader(System.in,StandardCharsets.UTF_8));
         String raw=input.readLine();
@@ -90,11 +129,32 @@ public final class MobileContract {
         check(partial.optInt("failed")==1,"missing project error");
         check(partial.getJSONArray("threads").length()==rows.length()-50,"hidden rows remained");
         System.out.println("PASS project hidden");
+        String rawB=input.readLine();
+        String tokenB=new Link(rawB).post("pair",new JSONObject()).getString("token");
+        Link second=new Link(rawB.substring(0,rawB.lastIndexOf('|')+1)+tokenB);
+        ComputerBook book=ComputerBook.empty().add(client);
+        String firstId=book.selected;
+        book=book.add(second);
+        String secondId=book.selected;
+        for(int i=0;i<6;i++){
+            boolean useFirst=i%2!=0;
+            book=ComputerBook.load(book.select(useFirst?firstId:secondId).snapshot(),"");
+            Link selected=new Link(book.active().saved);
+            JSONObject response=status(selected,project,req);
+            check(response.getJSONArray("projects").length()==(useFirst?4:1),"wrong host");
+            if(i==0){
+                check(response.getJSONArray("projects").getJSONObject(0).getString("id").equals(project),"same project fixture");
+                selected.post("send",new JSONObject().put("text","second-test").put("projectId",project).put("requestId",req));
+            }
+        }
+        System.out.println("PASS switching between two paired PCs");
         input.readLine();
         try{
             client.post("status",new JSONObject());
             throw new AssertionError("old token accepted");
         }catch(Link.Rejected e){check(e.status==401,"wrong rejection");}
-        System.out.println("PASS disconnected");
+        Link remaining=new Link(book.select(secondId).active().saved);
+        check("sent".equals(status(remaining,project,req).getJSONObject("receipt").getString("state")),"other PC revoked");
+        System.out.println("PASS disconnected one PC, second still paired");
     }
 }

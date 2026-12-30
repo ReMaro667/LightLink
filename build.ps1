@@ -7,6 +7,9 @@ $jdk = (Get-ChildItem .tools -Directory -Filter 'jdk-17*' | Select-Object -First
 if (!$jdk) { $jdk=$env:JAVA_HOME }
 $java = "$jdk\bin"
 $work = ".tools\out"
+$dist = Join-Path $PSScriptRoot 'dist'
+$apk = Join-Path $work 'LightLink.apk'
+New-Item -Force -ItemType Directory $dist | Out-Null
 New-Item -Force -ItemType Directory "$work\classes","$work\dex" | Out-Null
 function Invoke-BuildStep($exe) {
     & $exe @args
@@ -29,7 +32,8 @@ if(!(Test-Path $key)){
     $env:LOCAL_SIGN_PASS=Get-Content .tools\local.pass
 }
 try {
-    Invoke-BuildStep "$java\java.exe" -jar "$build\lib\apksigner.jar" sign --ks $key --ks-pass env:LOCAL_SIGN_PASS --out LightLink.apk "$work\aligned.apk"
-    Invoke-BuildStep "$java\java.exe" -jar "$build\lib\apksigner.jar" verify --verbose LightLink.apk
+    Invoke-BuildStep "$java\java.exe" -jar "$build\lib\apksigner.jar" sign --ks $key --ks-pass env:LOCAL_SIGN_PASS --out $apk "$work\aligned.apk"
+    Invoke-BuildStep "$java\java.exe" -jar "$build\lib\apksigner.jar" verify --verbose $apk
 } finally { Remove-Item Env:LOCAL_SIGN_PASS }
-Get-Item LightLink.apk | Select-Object Name,Length
+Copy-Item -LiteralPath $apk -Destination $dist -Force
+Get-Item -LiteralPath "$dist\LightLink.apk" | Select-Object FullName,Length

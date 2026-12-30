@@ -19,6 +19,11 @@ final class DraftBook {
         drafts.remove(key);
         if(!text.isEmpty())drafts.put(key,text);
     }
+    void forget(String id){
+        String prefix=id+"/";
+        drafts.keySet().removeIf(key->key.startsWith(prefix));
+        pending.keySet().removeIf(key->key.startsWith(prefix));
+    }
     void clear(){drafts.clear();pending.clear();}
     Pending begin(String key,String body){
         Pending p=new Pending(UUID.randomUUID().toString(),body.trim());

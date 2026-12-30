@@ -2,6 +2,7 @@ package local.lightlink;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.Dialog;
 import android.app.AlertDialog;
 import android.content.pm.PackageManager;
 import android.content.ClipData;
@@ -43,8 +44,8 @@ public final class Main extends Activity {
     AlertDialog.Builder dialog(){
         return new AlertDialog.Builder(this,dark?AlertDialog.THEME_DEVICE_DEFAULT_DARK:AlertDialog.THEME_DEVICE_DEFAULT_LIGHT);
     }
-    final ExecutorService net=Executors.newSingleThreadExecutor();
-    final ExecutorService heartbeat=Executors.newSingleThreadExecutor();
+    ExecutorService net=Executors.newSingleThreadExecutor();
+    ExecutorService heartbeat=Executors.newSingleThreadExecutor();
     final Handler ui=new Handler(Looper.getMainLooper());
     final DraftBook drafts=new DraftBook();
     String resumeProject="",resumeThread="",resumeTitle="",resumeFilter="";
@@ -56,7 +57,12 @@ public final class Main extends Activity {
     int listY, listLimit=60;
     boolean listSearching;
     boolean awaitingReceipt;
-    Link link;
+    volatile Link link;
+    ComputerBook computers=ComputerBook.empty();
+    final Map<String,Bundle> positions=new HashMap<>();
+    Dialog sheet;
+    TextView sheetStatus,sheetTitle;
+    boolean saveWarning;
     volatile int generation;
     String tid="", screen="", last="", version="";
     boolean fastSync;
@@ -147,7 +153,9 @@ public final class Main extends Activity {
             ImageView logo=new ImageView(this);logo.setImageResource(getApplicationInfo().icon);
             top.addView(logo,dp(29),dp(29));top.addView(new Space(this),dp(9),1);
         }
-        deviceName=single(machine,16,INK,true);top.addView(deviceName,flex());
+        deviceName=single(machine,16,INK,true);deviceName.setMinHeight(dp(48));
+        deviceName.setGravity(Gravity.CENTER_VERTICAL);deviceName.setOnClickListener(v->connectionMenu());
+        top.addView(deviceName,flex());
         badge=label("",13,GRAY,true);badge.setMinHeight(dp(48));badge.setGravity(Gravity.CENTER);
         badge.setOnClickListener(v->connectionMenu());top.addView(badge);root.addView(top);
         banner=label("",14,WARN,true);box(banner,ALERT,12);
@@ -215,32 +223,127 @@ public final class Main extends Activity {
     }
     public void onCreate(Bundle b){
         super.onCreate(b);palette();
-        try{link=new Link(getPreferences(0).getString("link",""));
-            if(b!=null&&b.getString("pair","").equals(getPreferences(0).getString("pair",""))){
+        loadComputers(b);
+    }
+    void loadComputers(Bundle b){
+        try{
+            String value=PairVault.load(getPreferences(0));
+            computers=ComputerBook.load(value,getPreferences(0).getString("pair",""));
+            if(value.startsWith("LC1|")||getPreferences(0).contains("link"))persist(computers);
+            if(b!=null&&computers.active()!=null&&computers.selected.equals(b.getString("pair",""))){
                 try{drafts.restore(b.getString("drafts","[]"));}catch(JSONException invalid){drafts.clear();}
-                resumeProject=b.getString("resumeProject","");
-                resumeThread=b.getString("resumeThread","");
-                resumeTitle=b.getString("resumeTitle","");
-                resumeFilter=b.getString("filter","");
+                Bundle saved=b.getBundle("positions");
+                if(saved!=null)for(String id:computers.entries.keySet()){
+                    Bundle pos=saved.getBundle(id);
+                    if(pos!=null)positions.put(id,pos);
+                }
             }
-            list();}
-        catch(Exception e){welcome();}
+            activate();
+        }catch(Exception e){
+            reset("locked");root.setGravity(Gravity.CENTER_VERTICAL);
+            root.addView(label("无法读取配对记录",23,INK,true));gap(root,12);
+            root.addView(label("请先解锁手机再重试。原来的电脑列表仍保留在手机上。",15,GRAY,false));gap(root,22);
+            root.addView(button("重试",true,v->loadComputers(b)));gap(root,12);
+            root.addView(button("重置配对记录",false,v->dialog().setTitle("清空手机上的所有配对？")
+                    .setMessage("每台电脑都需要解除配对后重新扫码。电脑上的对话不会删除。")
+                    .setNegativeButton("取消",null).setPositiveButton("清空配对",(d,i)->{
+                        if(getPreferences(0).edit().remove("sealed").remove("link").remove("pair").commit()){
+                            computers=ComputerBook.empty();positions.clear();drafts.clear();welcome();
+                        }else pop("无法清空配对，请检查手机存储");
+                    }).show()));
+        }
+    }
+    boolean persist(ComputerBook next){
+        try{
+            PairVault.save(getPreferences(0),next.snapshot(),next.selected);
+            computers=next;saveWarning=false;return true;
+        }catch(Exception failure){
+            if(!saveWarning)
+                pop("电脑列表未保存，请检查手机存储");
+            saveWarning=true;return false;
+        }
     }
     void saveDraft(){
         if(screen.equals("chat")&&draft!=null)drafts.put(draftKey(),draft.getText().toString());
     }
+    void rememberPosition(){
+        if(!connectedPage()||computers.active()==null)return;
+        saveDraft();
+        Bundle pos=new Bundle();
+        pos.putString("filter",resumeFilter.isEmpty()?filter:resumeFilter);
+        if(screen.equals("chat")||!resumeProject.isEmpty()){
+            boolean chat=screen.equals("chat");
+            pos.putString("project",chat?project:resumeProject);
+            pos.putString("thread",chat?tid:resumeThread);
+            pos.putString("title",chat?title:resumeTitle);
+        }
+        positions.put(computers.selected,pos);
+    }
     protected void onSaveInstanceState(Bundle state){
         super.onSaveInstanceState(state);
-        if(!connectedPage()||this.state==Connection.EXPIRED)return;
-        saveDraft();
-        state.putString("pair",getPreferences(0).getString("pair",""));
-        state.putString("filter",filter);
+        if(computers.active()==null)return;
+        rememberPosition();
+        state.putString("pair",computers.selected);
+        Bundle saved=new Bundle();
+        for(Map.Entry<String,Bundle> item:positions.entrySet())saved.putBundle(item.getKey(),item.getValue());
+        state.putBundle("positions",saved);
         try{state.putString("drafts",drafts.snapshot());}catch(JSONException ignored){}
-        if(screen.equals("chat")){
-            state.putString("resumeProject",project);
-            state.putString("resumeThread",tid);
-            state.putString("resumeTitle",title);
+    }
+    void detach(){
+        // Delayed callbacks must never reach a new screen, even after switching A → B → A.
+        generation++;link=null;
+        ui.removeCallbacks(refresh);ui.removeCallbacks(ping);
+        net.shutdown();heartbeat.shutdownNow();
+        net=Executors.newSingleThreadExecutor();heartbeat=Executors.newSingleThreadExecutor();
+        projects.clear();threads=null;project=tid=title=filter=listQuery="";
+        listY=0;listLimit=60;listSearching=false;
+        checking=fastSync=sending=awaitingReceipt=false;
+        state=Connection.CHECKING;
+        resumeProject=resumeThread=resumeTitle=resumeFilter="";
+        draft=search=null;scroll=null;body=chips=null;
+        receiptNote=jump=send=badge=banner=newChat=deviceName=headline=info=null;
+    }
+    void activate()throws Exception{
+        ComputerBook.Entry entry=computers.active();
+        if(entry==null){welcome();return;}
+        link=new Link(entry.saved);machine=entry.title();
+        Bundle pos=positions.get(entry.id);
+        if(pos!=null){
+            resumeFilter=pos.getString("filter","");
+            resumeProject=pos.getString("project","");
+            resumeThread=pos.getString("thread","");
+            resumeTitle=pos.getString("title","");
         }
+        list();
+    }
+    void change(ComputerBook next){
+        ComputerBook old=computers;
+        boolean switchPC=!next.selected.equals(old.selected);
+        if(switchPC)rememberPosition();
+        saveWarning=false;
+        if(!persist(next)){
+            if(screen.equals("pair")){
+                pop("新增配对未保存，请在这台电脑解除配对后重试");cancelScan();
+            }
+            return;
+        }
+        for(String id:old.entries.keySet())if(!next.entries.containsKey(id)){
+            drafts.forget(id);positions.remove(id);
+        }
+        if(switchPC){
+            detach();
+            try{activate();}catch(Exception failure){loadComputers(null);}
+        }else{
+            machine=computers.active().title();paintStatus();
+        }
+    }
+    void requestScan(){
+        if(checkSelfPermission(Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED)
+            requestPermissions(new String[]{Manifest.permission.CAMERA},1);
+        else scan();
+    }
+    void cancelScan(){
+        try{activate();}catch(Exception failure){loadComputers(null);}
     }
     void welcome(){
         reset("welcome");
@@ -249,19 +352,15 @@ public final class Main extends Activity {
         root.addView(icon,dp(76),dp(76));gap(root,22);
         root.addView(label("轻连",36,INK,true));gap(root,8);
         root.addView(label("在手机上继续电脑里的 Codex 对话",18,GRAY,false));gap(root,36);
-        root.addView(label("1   电脑运行 LightLink.exe，添加项目\n2   手机与电脑连接同一局域网\n3   扫描电脑管理页上的二维码",16,INK,false));gap(root,28);
-        root.addView(button("扫码连接电脑",true,v->{
-            if(checkSelfPermission(Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED)
-                requestPermissions(new String[]{Manifest.permission.CAMERA},1);
-            else scan();
-        }));
-        if(link!=null){gap(root,12);root.addView(button("返回原来的连接",false,v->list()));}
+        root.addView(label("1   电脑运行 LightLink.exe，添加项目\n2   首次配对时连接同一局域网\n3   扫描电脑管理页上的二维码",16,INK,false));gap(root,28);
+        root.addView(button("扫码连接电脑",true,v->requestScan()));
     }
     public void onRequestPermissionsResult(int code,String[] permissions,int[] grants){
         if(code==1 && grants.length>0 && grants[0]==PackageManager.PERMISSION_GRANTED)scan();
         else pop("需要相机权限来扫描配对码");
     }
     void scan(){
+        rememberPosition();detach();
         reset("scan");root.addView(label("扫描配对码",26,INK,true));gap(root,8);
         root.addView(label("只扫描自己电脑上生成的轻连二维码",14,GRAY,false));gap(root,16);
         preview=new SurfaceView(this);
@@ -271,7 +370,7 @@ public final class Main extends Activity {
             public void surfaceChanged(SurfaceHolder h,int f,int w,int d){}
             public void surfaceDestroyed(SurfaceHolder h){stopCam();}
         });
-        gap(root,15); root.addView(button("取消",false,v->welcome()));
+        gap(root,15); root.addView(button("取消",false,v->cancelScan()));
     }
     void startCam(){
         if(!visible||camera!=null||preview==null||!preview.getHolder().getSurface().isValid())return;
@@ -288,13 +387,13 @@ public final class Main extends Activity {
                 try{
                     PlanarYUVLuminanceSource src=new PlanarYUVLuminanceSource(bytes,size.width,size.height,0,0,size.width,size.height,false);
                     String raw=new QRCodeReader().decode(new BinaryBitmap(new HybridBinarizer(src))).getText();
-                    if(!raw.startsWith("LC1|"))return;
+                    if(!raw.startsWith("LC1|")||raw.contains("\n")||raw.contains("\r"))return;
                     cam.setPreviewCallback(null);
                     ui.post(()->{if("scan".equals(screen))pair(raw);});
                 }catch(ReaderException ignored){}
             });
             camera.startPreview();
-        }catch(Exception e){stopCam();pop("无法启动相机");ui.post(()->welcome());}
+        }catch(Exception e){stopCam();pop("无法启动相机");ui.post(()->{if(screen.equals("scan"))cancelScan();});}
     }
     void stopCam(){
         if(camera!=null){camera.setPreviewCallback(null);camera.stopPreview();camera.release();camera=null;}
@@ -308,21 +407,14 @@ public final class Main extends Activity {
                 String key=pending.post("pair",new JSONObject()).getString("token");
                 String saved=raw.substring(0,raw.lastIndexOf('|')+1)+key;
                 Link next=new Link(saved);
-                ui.post(()->{if(g==generation){
-                    link=next;project=filter="";machine="我的电脑";projects.clear();checking=false;
-                    state=Connection.CHECKING;fastSync=false;drafts.clear();
-                    resumeProject=resumeThread=resumeTitle=resumeFilter="";
-                    listQuery="";listY=0;listSearching=false;listLimit=60;
-                    getPreferences(0).edit().putString("link",saved).putString("pair",UUID.randomUUID().toString()).remove("project").apply();list();
-                }});
-            }catch(Exception e){ui.post(()->{if(g==generation){pop(error(e));welcome();}});}
+                ui.post(()->{if(g==generation)change(computers.add(next));});
+            }catch(Exception e){ui.post(()->{if(g==generation){pop(error(e));cancelScan();}});}
         });
     }
 
-
     String error(Exception e){
         if(e instanceof Link.Rejected)return e.getMessage();
-        return "无法连接电脑，请检查局域网和配对状态";
+        return "无法连接电脑，请检查网络和配对状态";
     }
     boolean connectedPage(){return screen.equals("list")||screen.equals("chat");}
     boolean online(){return state==Connection.ONLINE;}
@@ -330,46 +422,165 @@ public final class Main extends Activity {
         JSONObject p=projects.get(project);
         return p==null?"未共享项目":p.optString("name");
     }
-    String draftKey(){return project+"/"+tid;}
+    String draftKey(){return computers.active().draftKey(project,tid);}
     void enable(View button, boolean ready){
         button.setEnabled(ready);button.setAlpha(ready?1f:.45f);
     }
-    void connectionMenu(){
-        if(sending){pop("正在发送，请稍候");return;}
-        String[] options={"立即检查连接","重新扫码 / 更换电脑"};
-        dialog().setTitle(machine).setItems(options,(dialog,which)->{
-            if(sending)return;
-            if(which==0){ping();if(online())refresh();}
-            else{
-                saveDraft();
-                welcome();
+    void closeSheet(){
+        sheetStatus=sheetTitle=null;
+        if(sheet!=null){sheet.dismiss();sheet=null;}
+    }
+    LinearLayout sheet(String title){
+        closeSheet();
+        Dialog panel=new Dialog(this);
+        sheet=panel;
+        panel.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        panel.setCanceledOnTouchOutside(true);
+        panel.setOnDismissListener(d->{if(sheet==panel){sheet=null;sheetStatus=sheetTitle=null;}});
+        ScrollView viewport=new ScrollView(this){
+            protected void onMeasure(int width,int height){
+                int cap=(int)(getResources().getDisplayMetrics().heightPixels*.82f);
+                if(MeasureSpec.getMode(height)!=MeasureSpec.UNSPECIFIED)cap=Math.min(cap,MeasureSpec.getSize(height));
+                super.onMeasure(width,MeasureSpec.makeMeasureSpec(cap,MeasureSpec.AT_MOST));
             }
-        }).setNegativeButton("取消",null).show();
+        };
+        LinearLayout content=row(false);
+        content.setPadding(dp(18),dp(10),dp(18),dp(20));
+        LinearLayout head=row(true);head.addView(label(title,22,INK,true),flex());
+        TextView done=label("关闭",15,ACCENT,true);done.setGravity(Gravity.CENTER);
+        done.setOnClickListener(v->closeSheet());head.addView(done,dp(52),dp(48));
+        content.addView(head);gap(content,8);
+        viewport.addView(content);box(viewport,BG,22);viewport.setClipToOutline(true);
+        panel.setContentView(viewport);
+        Window window=panel.getWindow();
+        window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+        window.setGravity(Gravity.BOTTOM);window.setDimAmount(.38f);
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        panel.show();window.setLayout(-1,-2);
+        return content;
+    }
+    void updateSheetStatus(){
+        String route;
+        if(online()){
+            Remote active=link.remote;
+            String kind=active!=null&&active.direct()?"自建中转":"远程中转";
+            route=link.away?kind:active==null?"局域网":"局域网 · 已配置"+kind;
+            route+=" · "+link.latency+" ms";
+        }else if(state==Connection.OFFLINE)route="已断开，正在重连";
+        else if(state==Connection.EXPIRED)route="配对已失效";
+        else if(state==Connection.UPDATE)route="请更新电脑端";
+        else route="正在连接…";
+        sheetTitle.setText(machine);
+        sheetStatus.setText(route);
+        sheetStatus.setTextColor(online()?GOOD:state==Connection.CHECKING?GRAY:WARN);
+    }
+    void connectionMenu(){
+        if(!connectedPage())return;
+        LinearLayout content=sheet("我的电脑");
+        ArrayList<ComputerBook.Entry> rows=new ArrayList<>(computers.entries.values());
+        rows.remove(computers.active());rows.add(0,computers.active());
+        for(ComputerBook.Entry entry:rows){
+            boolean current=entry==computers.active();
+            LinearLayout card=row(true);box(card,current?MINT:SUB,15);
+            card.setPadding(dp(14),dp(11),dp(5),dp(11));
+            LinearLayout detail=row(false);
+            LinearLayout line=row(true);
+            TextView name=single(entry.title(),16,INK,true);
+            if(current)sheetTitle=name;
+            line.addView(name,flex());
+            if(current)line.addView(label("  当前",13,ACCENT,true));
+            detail.addView(line);gap(detail,3);
+            if(current){
+                sheetStatus=label("",13,GRAY,false);updateSheetStatus();
+                detail.addView(sheetStatus);
+            }else{
+                detail.addView(single("点按切换  ·  "+entry.shortId(),13,GRAY,false));
+                card.setOnClickListener(v->{closeSheet();change(computers.select(entry.id));});
+            }
+            card.addView(detail,flex());
+            TextView more=label("•••",16,GRAY,true);more.setGravity(Gravity.CENTER);
+            more.setContentDescription("管理 "+entry.title());
+            more.setOnClickListener(v->editComputer(entry.id));
+            card.addView(more,dp(48),dp(48));content.addView(card);gap(content,9);
+        }
+        if(sending){
+            content.addView(label("正在发送，切换电脑后将保留草稿，切回时核对发送结果。",13,GRAY,false));
+            gap(content,6);
+        }
+        gap(content,6);content.addView(button("＋   扫码添加电脑",true,v->{closeSheet();requestScan();}));
+        gap(content,9);content.addView(button("检查当前连接",false,v->{closeSheet();ping();if(online())refresh();}));
+        try{
+            String versionName=getPackageManager().getPackageInfo(getPackageName(),0).versionName;
+            TextView build=label("轻连 Android  "+versionName,12,GRAY,false);
+            build.setGravity(Gravity.CENTER);gap(content,12);content.addView(build);
+        }catch(PackageManager.NameNotFoundException ignored){}
+    }
+    void editComputer(String id){
+        ComputerBook.Entry entry=computers.entries.get(id);
+        LinearLayout content=sheet("管理电脑");
+        content.addView(label((entry.name.isEmpty()?"电脑":entry.name)+"  ·  "+entry.shortId(),14,GRAY,false));
+        gap(content,18);
+        EditText alias=new EditText(this);
+        alias.setSingleLine(true);alias.setHint("备注名，留空使用电脑名称");
+        alias.setTextSize(16);alias.setHintTextColor(GRAY);alias.setTextColor(INK);
+        alias.setPadding(dp(14),dp(12),dp(14),dp(12));box(alias,SUB,12);
+        alias.setFilters(new InputFilter[]{new InputFilter.LengthFilter(32)});
+        alias.setText(entry.alias);alias.setSelection(alias.length());content.addView(alias);
+        gap(content,16);
+        content.addView(button("保存备注",true,v->{
+            change(computers.rename(id,alias.getText().toString()));connectionMenu();
+        }));gap(content,10);
+        TextView forget=button("忘记这台电脑",false,v->confirmRemoval(id));
+        forget.setTextColor(WARN);box(forget,ALERT,13);content.addView(forget);
+    }
+    void confirmRemoval(String id){
+        ComputerBook.Entry entry=computers.entries.get(id);
+        LinearLayout content=sheet("忘记这台电脑？");
+        content.addView(label(entry.title()+"  ·  "+entry.shortId(),17,INK,true));gap(content,10);
+        content.addView(label("仅清除此手机上与这台电脑的配对和草稿。电脑上的对话会保留。若要撤销授权或重新扫码，请在电脑端点「解除配对」。",15,GRAY,false));
+        gap(content,18);LinearLayout buttons=row(true);
+        buttons.addView(button("取消",false,v->connectionMenu()),flex());
+        buttons.addView(new Space(this),dp(10),1);
+        TextView forget=button("确认忘记",false,v->{closeSheet();change(computers.remove(id));});
+        forget.setTextColor(WARN);box(forget,ALERT,13);buttons.addView(forget,flex());
+        content.addView(buttons);
     }
     void paintStatus(){
         if(!connectedPage())return;
         boolean chat=screen.equals("chat"),known=projects.containsKey(project);
-        deviceName.setText(chat&&known?projectName():machine);
+        deviceName.setText(machine);
+        deviceName.setContentDescription(machine+"，切换电脑");
         String text="连接中",alert="";
-        if(online())text="已连接";
+        if(online())text=link.away?"远程":"局域网";
         if(state==Connection.OFFLINE){
-            text="已断开";alert="电脑连接已断开，正在自动重连。点此重试或重新扫码。";
+            text="已断开";alert="电脑连接已断开，正在自动重连。点此重试或切换电脑。";
         }else if(state==Connection.EXPIRED){
-            text="配对失效";alert="电脑已解除配对，请点此重新扫码。";
+            text="配对失效";alert="电脑已解除配对，请点此扫码添加或切换电脑。";
         }else if(state==Connection.UPDATE){
             text="版本不兼容";alert="请更新电脑端，再扫描新的配对码。";
         }else if(online()&&chat&&!known)alert="该项目已停止共享，请返回会话列表。";
         badge.setText("●  "+text+"  ▾");
+        if(sheetStatus!=null)updateSheetStatus();
         badge.setTextColor(online()?GOOD:state==Connection.CHECKING?GRAY:WARN);
         banner.setText(alert);banner.setVisibility(alert.isEmpty()?View.GONE:View.VISIBLE);
         if(chat){
             headline.setVisibility(known?View.VISIBLE:View.GONE);
+            if(known)headline.setText(projectName()+"  ·  "+title);
             boolean uncertain=drafts.pending(draftKey())!=null&&!sending;
             receiptNote.setVisibility(uncertain&&known?View.VISIBLE:View.GONE);
             if(uncertain)receiptNote.setText(awaitingReceipt?"正在核对发送结果，消息不会自动重发":"未能确认送达，请先检查会话，避免重复发送");
             enable(send,online()&&known&&!sending&&!busy&&!awaitingReceipt&&(tid.isEmpty()||loaded));
         }
-        else enable(newChat,online()&&!projects.isEmpty());
+        else{
+            enable(newChat,online()&&!projects.isEmpty());
+            if(projects.isEmpty())showEmptyState();
+        }
+    }
+    void showEmptyState(){
+        info.setVisibility(View.VISIBLE);
+        if(online())info.setText("在电脑端开启「在手机端显示」后，会话会出现在这里");
+        else if(state==Connection.CHECKING)info.setText("正在连接 "+machine+"…");
+        else info.setText("点顶部电脑名称可切换或添加电脑");
     }
     void ping(){
         ui.removeCallbacks(ping);
@@ -393,10 +604,15 @@ public final class Main extends Activity {
                 ui.post(()->{
                     if(current!=link)return;
                     checking=false;
+                    ComputerBook updated=computers.sync(current,device);
+                    if(updated!=computers){
+                        boolean configChanged=!updated.active().saved.equals(computers.active().saved);
+                        if(persist(updated)&&configChanged&&current.remote!=null&&!current.away)pop("远程设置已同步");
+                    }
                     if(!connectedPage()||!visible)return;
                     boolean resume=!online();
                     if(state==Connection.OFFLINE)pop("电脑已重新连接");
-                    state=Connection.ONLINE;machine=device;fastSync=data.optInt("syncVersion")>=1;
+                    state=Connection.ONLINE;machine=computers.active().title();fastSync=data.optInt("syncVersion")>=1;
                     boolean changed=!projects.keySet().equals(next.keySet());
                     projects.clear();projects.putAll(next);
                     if(!resumeFilter.isEmpty()){
@@ -462,7 +678,7 @@ public final class Main extends Activity {
         String[] names=new String[keys.size()];
         for(int i=0;i<names.length;i++){
             JSONObject p=projects.get(keys.get(i));
-            boolean hasDraft=create&&drafts.get(keys.get(i)+"/")!=null;
+            boolean hasDraft=create&&drafts.get(computers.active().draftKey(keys.get(i),""))!=null;
             names[i]=p==null?"全部":p.optString("name")+(hasDraft?"  ·  草稿":p.optBoolean("busy")?"  ·  回复中":"");
         }
         dialog().setTitle(create?"选择新对话所属项目":"切换项目")
@@ -496,7 +712,8 @@ public final class Main extends Activity {
     }
     void reloadList(){
         generation++;polling=false;threads=null;shownLimit=listLimit;last=version="";body.removeAllViews();
-        info.setVisibility(View.VISIBLE);info.setText(projects.isEmpty()?"在电脑端开启「在手机端显示」后，会话会出现在这里":"正在同步会话…");
+        if(projects.isEmpty())showEmptyState();
+        else{info.setVisibility(View.VISIBLE);info.setText("正在同步会话…");}
         refresh();
     }
     void drawThreads(){
@@ -526,7 +743,7 @@ public final class Main extends Activity {
             head.addView(label("  "+date,12,GRAY,false));data.addView(head);gap(data,5);
             LinearLayout meta=row(true);
             TextView pnameLabel=single(pname,13,ACCENT,false);pnameLabel.setMaxWidth(dp(110));meta.addView(pnameLabel);
-            String saved=drafts.get(key+"/"+id);
+            String saved=drafts.get(computers.active().draftKey(key,id));
             String detail=item.optBoolean("busy")?"正在回复…":saved!=null?"草稿  "+saved:
                     summary.isEmpty()||summary.equals(name)?"Codex 对话":summary;
             meta.addView(single("  ·  "+detail,14,GRAY,false),flex());
@@ -746,12 +963,10 @@ public final class Main extends Activity {
     void delivered(String next,boolean recovered){
         // Discard any read started before a delayed acknowledgement arrived.
         generation++;polling=false;
-        String keep=drafts.delivered(draftKey(),project+"/"+next,draft.getText().toString());
+        String keep=drafts.delivered(draftKey(),computers.active().draftKey(project,next),draft.getText().toString());
         sending=false;awaitingReceipt=false;busy=true;
         draft.setText(keep);draft.setSelection(draft.length());draft.setEnabled(true);
-        if(tid.isEmpty()){
-            title="新对话";headline.setText(title);
-        }
+        if(tid.isEmpty())title="新对话";
         tid=next;version="";info.setText("已发送，等待回复…");
         if(recovered)pop("已确认电脑收到消息");
         paintStatus();refresh();
@@ -761,8 +976,7 @@ public final class Main extends Activity {
         if(screen.equals("chat")){
             saveDraft();
             list();
-        }else if(screen.equals("scan"))welcome();
-        else if(screen.equals("welcome")&&link!=null)list();
+        }else if(screen.equals("scan"))cancelScan();
         else if(!screen.equals("pair"))finish();
     }
     public void onBackPressed(){back();}
@@ -784,5 +998,5 @@ public final class Main extends Activity {
         }
         super.onPause();
     }
-    protected void onDestroy(){generation++;link=null;net.shutdownNow();heartbeat.shutdownNow();super.onDestroy();}
+    protected void onDestroy(){closeSheet();generation++;link=null;net.shutdownNow();heartbeat.shutdownNow();super.onDestroy();}
 }

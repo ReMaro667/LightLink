@@ -39,6 +39,15 @@ def run(java):
         host=stack.enter_context(SecureHost(address,0,registry))
         threading.Thread(target=host.serve_forever,daemon=True).start()
         stack.callback(host.shutdown)
+        other=Projects()
+        stack.callback(other.close)
+        other.seed=registry.seed  # force a collision for the same project on two independent hosts
+        second_key=other.add(Path(tmp)/"0")
+        assert second_key==keys[0]
+        other.items[second_key].start=Mock(return_value={"id":str(uuid.uuid4())})
+        second=stack.enter_context(SecureHost(address,0,other))
+        threading.Thread(target=second.serve_forever,daemon=True).start()
+        stack.callback(second.shutdown)
         with subprocess.Popen([java,"-cp",r".tools\json-test.jar;.tools\wire","local.lightlink.MobileContract","live"],
                               stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,encoding="utf-8") as proc:
             def read(expected):
@@ -50,6 +59,7 @@ def run(java):
                 proc.stdin.flush()
             try:
                 read("drafts")
+                read("computers")
                 send(host.payload)
                 read("sync")
                 read("receipt")
@@ -57,6 +67,10 @@ def run(java):
                 registry.set_visible(keys[0],False)
                 send()
                 read("project hidden")
+                send(second.payload)
+                read("switching")
+                registry.items[keys[0]].start.assert_called_once_with(None,"offline-test")
+                other.items[second_key].start.assert_called_once_with(None,"second-test")
                 host.renew()
                 send()
                 read("disconnected")
