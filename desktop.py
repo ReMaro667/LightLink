@@ -12,6 +12,8 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageTk
 from bridge import Projects, SecureHost, Problem, PRIVATE, lan_ip
 from dashboard import Dashboard
+import dashboard
+from pairing import Pairing
 from sync_probe import find_codex
 
 INK = "#22233e"
@@ -76,6 +78,11 @@ def render_icon(kind, scale, color=ACCENT):
         box(5,5,19,16,2,stroke=1.6)
         line((6,6),(6,3),(11,3),(13,5),stroke=1.6)
         line((2,7),(2,17),(3,18),(15,18),stroke=1.6)
+    elif kind=="remote":
+        box(1,3,19,15,2,stroke=1.6)
+        line((10,15),(10,18),stroke=1.6)
+        line((6,18),(14,18),stroke=1.6)
+        line((5,9),(8,9),(10,6),(12,12),(14,9),(16,9),stroke=1.5)
     elif kind=="terminal":
         line((3,4),(9,10),(3,16))
         line((10,16),(18,16))
@@ -143,21 +150,24 @@ class Window:
         self.text(sidebar,socket.gethostname(),14,INK,True).pack(fill="x",padx=u(23))
         self.text(sidebar,"本机  ·  Codex",12,MUTED).pack(fill="x",padx=u(23),pady=(u(4),u(24)))
         self.tabs = []
-        for i, title in enumerate(("共享项目", "运行日志")):
+        for i, title in enumerate(("共享项目", "运行日志", "远程连接")):
             tab = self.button(sidebar,title,lambda idx=i:self.page(idx))
             tab.config(anchor="w",font=self.font(15,True),pady=u(11),compound="left",text="  "+title)
             tab.pack(fill="x",padx=u(14),pady=u(4))
             self.tabs.append(tab)
-        self.text(sidebar,"代码只读    ·    v0.5",12,MUTED).pack(side="bottom",anchor="w",padx=u(23),pady=u(21))
+        self.text(sidebar,"代码只读    ·    v0.7",12,MUTED).pack(side="bottom",anchor="w",padx=u(23),pady=u(21))
         self.body=tk.Frame(root,bg=WHITE)
         self.body.pack(fill="both",expand=True)
         footer = tk.Frame(self.body,bg=WHITE)
         footer.pack(side="bottom",fill="x",padx=u(27),pady=(0,u(20)))
         self.endpoint = self.text(footer,"正在查找局域网接口…",12,MUTED)
         self.endpoint.pack(side="left")
-        self.text(footer,"最小化后保持运行",12,MUTED).pack(side="right")
+        self.remote_button = self.button(footer,"远程连接 · 未启用",self.remote_settings)
+        self.remote_button.pack(side="right")
         self.home = tk.Frame(self.body,bg=WHITE)
         self.journal = tk.Frame(self.body,bg=WHITE)
+        from remote_panel import RemotePanel
+        self.remote = RemotePanel(self, qr_image, dashboard.project_file)
         self.make_home()
         self.make_log()
         self.page(0)
@@ -193,20 +203,22 @@ class Window:
     def page(self, index):
         if index!=0:
             self.expand_code(False)
-        for i, frame in enumerate((self.home,self.journal)):
+        if index==2:
+            self.remote_button.pack_forget()
+            self.remote.show()
+        else:
+            self.remote.clear()
+            self.remote_button.pack(side="right")
+        for i, frame in enumerate((self.home,self.journal,self.remote.frame)):
             color=ACCENT if i==index else MUTED
             self.tabs[i].configure(bg="#e5e6fc" if i==index else BG,fg=color,
-                                   image=self.icon(("projects","terminal")[i],color))
+                                   image=self.icon(("projects","terminal","remote")[i],color))
             if i==index:
                 frame.pack(fill="both",expand=True,padx=self.u(24),pady=self.u(18))
             else:
                 frame.pack_forget()
 
-    def make_home(self):
-        u = self.u
-        self.hero=tk.Frame(self.home,bg=WASH,height=u(96))
-        self.hero.pack(fill="x",pady=(u(7),u(10)))
-        self.hero.pack_propagate(False)
+    def round_card(self,frame):
         # Only the four corners need sprites. The center stretches without scaling any icon.
         corners=render_icon("corners",self.scale)
         half=corners.width//2
@@ -215,9 +227,16 @@ class Window:
                 left=x*(corners.width-half)
                 top=y*(corners.height-half)
                 tile=ImageTk.PhotoImage(corners.crop((left,top,left+half,top+half)))
-                corner=tk.Label(self.hero,bg=WHITE,image=tile,bd=0,padx=0,pady=0)
+                corner=tk.Label(frame,bg=WHITE,image=tile,bd=0,padx=0,pady=0)
                 corner.image=tile
                 corner.place(relx=x,rely=y,anchor=("s" if y else "n")+("e" if x else "w"))
+
+    def make_home(self):
+        u = self.u
+        self.hero=tk.Frame(self.home,bg=WASH,height=u(96))
+        self.hero.pack(fill="x",pady=(u(7),u(10)))
+        self.hero.pack_propagate(False)
+        self.round_card(self.hero)
         self.phone=tk.Label(self.hero,bg=WASH,bd=0,image=self.icon("phone",MUTED))
         self.phone.pack(side="left",padx=(u(21),u(16)))
         self.connection=self.button(self.hero,"正在启动",self.manage_connection)
@@ -236,7 +255,7 @@ class Window:
         instructions=tk.Frame(self.pair,bg=WHITE)
         instructions.pack(side="left",fill="x",expand=True)
         self.text(instructions,"用轻连扫码连接",16,bold=True).pack(anchor="w")
-        self.text(instructions,"手机和电脑需连接同一局域网。",13,MUTED).pack(anchor="w",pady=(u(7),u(3)))
+        self.text(instructions,"首次配对需连接同一局域网。",13,MUTED).pack(anchor="w",pady=(u(7),u(3)))
         self.text(instructions,"配对码仅限使用一次，请勿分享。",13,MUTED).pack(anchor="w")
         self.renew=self.button(instructions,"刷新配对码",self.renew_code)
         self.renew.pack(anchor="w",pady=(u(12),0))
@@ -373,6 +392,9 @@ class Window:
             self.history.see("end")
         self.history.configure(state="disabled")
 
+    def remote_settings(self):
+        self.page(2)
+
     def start(self):
         if self.starting:
             return
@@ -388,7 +410,7 @@ class Window:
                 ip=self.ip or lan_ip()
                 if not ip or not any(ip in network for network in PRIVATE):
                     raise ValueError("没有找到局域网地址，请连接家庭或办公网络后重试")
-                host=SecureHost(ip,0,Projects())
+                host=SecureHost(ip,0,Projects(),store=Pairing(dashboard.project_file().with_name("pairing.bin")))
                 try:
                     self.ready.put(Dashboard(host, initial=self.initial))
                 except Exception:
@@ -417,6 +439,7 @@ class Window:
                     self.panel=item
                     host=item.host
                     threading.Thread(target=host.serve_forever,kwargs={"poll_interval":.2},daemon=True).start()
+                    host.start_relay()
                     endpoint=f"{host.server_address[0]}:{host.server_port}"
                     self.endpoint.config(text="局域网服务运行中    ·    "+endpoint)
                     log.info("局域网服务已启动 · %s",endpoint)
@@ -438,6 +461,9 @@ class Window:
         if self.rows!=rows:
             self.rows=rows
             self.draw_rows(*rows)
+        relay=self.panel.host.relay
+        self.remote_button.config(text="远程连接 · "+(relay.status if relay else "未启用"))
+        self.remote.refresh()
         presence=state["presence"]
         labels={"online":"手机在线","waiting":"等待配对","background":"手机在后台","idle":"已配对 · 暂无活动"}
         if self.presence!=presence:
@@ -450,10 +476,10 @@ class Window:
             self.expand_code(self.expanded and bool(self.matrix))
         if state["paired"]:
             age=state["age"]
-            elapsed="刚刚" if age<5 else f"{age} 秒前" if age<60 else f"{age//60} 分钟前"
-            note={"online":"已通过局域网连接","background":"返回前台自动检查连接",
+            elapsed="等待重连" if age is None else "刚刚" if age<5 else f"{age} 秒前" if age<60 else f"{age//60} 分钟前"
+            note={"online":"已通过远程连接" if state["remote"] else "已通过局域网连接","background":"返回前台自动检查连接",
                   "idle":"手机可能已熄屏或离线"}[presence]
-            detail=f"{note}  ·  上次联系 {elapsed}"
+            detail="已恢复配对，等待手机自动重连" if age is None else f"{note}  ·  上次联系 {elapsed}"
             action="解除配对"
         elif self.matrix:
             left=state["remaining"]
@@ -587,7 +613,11 @@ class Window:
         if self.panel.state()["paired"]!=paired:
             self.update_panel()
             return
-        self.panel.renew()
+        try:
+            self.panel.renew()
+        except OSError:
+            self.alert("解除失败，配对记录仍然有效，请检查 data 目录权限或关闭轻连。")
+            return
         self.update_panel()
         if not paired:
             self.expand_code(True)

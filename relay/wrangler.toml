@@ -1,0 +1,16 @@
+name = "lightlink-relay"
+main = "worker.mjs"
+compatibility_date = "2025-04-28"
+workers_dev = true
+preview_urls = false
+
+[[durable_objects.bindings]]
+name = "LINK"
+class_name = "LinkRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["LinkRoom"]
+
+[observability]
+enabled = false

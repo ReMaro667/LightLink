@@ -8,8 +8,8 @@ if (!(Test-Path $builder)) {
     & $Python -m venv --without-pip $venv
     if ($LASTEXITCODE) { throw "venv creation failed" }
 }
-if (!(Test-Path "$venv\Lib\site-packages\PyInstaller")) {
-    & $Python -m pip --python $builder install --only-binary=:all: pyinstaller==6.22.3 cryptography==50.0.2 reportlab==4.4.9
+if (!(Test-Path "$venv\Lib\site-packages\PyInstaller") -or !(Test-Path "$venv\Lib\site-packages\websockets")) {
+    & $Python -m pip --python $builder install --only-binary=:all: pyinstaller==6.22.3 cryptography==50.0.2 reportlab==4.4.9 websockets==15.0.1
     if ($LASTEXITCODE) { throw "Build dependencies unavailable" }
 }
 $work = "$PWD\.tools\windows"

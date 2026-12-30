@@ -19,7 +19,8 @@ def check():
         for path in fixtures:
             path.mkdir()
         missing=base/"移动硬盘项目"
-        cache=base/"projects.json"
+        cache=base/"data"/"projects.json"
+        cache.parent.mkdir()
         cache.write_text(json.dumps({"hidden":[str(missing)]}),"utf-8")
         ctypes.windll.user32.SetProcessDPIAware()
         root=tk.Tk()
@@ -38,11 +39,107 @@ def check():
                 while app.panel is None and time.time()<until:
                     root.update()
                     time.sleep(.02)
-                assert app.panel and len(app.tabs)==2
+                assert app.panel and len(app.tabs)==3
                 for path in fixtures:
                     app.add(path)
                 root.update()
                 host=app.panel.host
+                from pairing import Pairing
+                setup=Pairing(cache.with_name("relay-setup.bin"))
+                preset={"origin":"https://test.example.org","secret":"k"*48}
+                setup.save(preset)
+                code=Pairing(cache.with_name("transfer-code.bin"))
+                code.save({"password":"dummy-transfer-code"})
+                def click(title):
+                    def children(frame):
+                        for widget in frame.winfo_children():
+                            yield widget
+                            yield from children(widget)
+                    next(w for w in children(app.remote.frame)
+                         if isinstance(w,tk.Button) and w.cget("text")==title).invoke()
+                    root.update()
+                app.remote_button.invoke()
+                root.update()
+                panel=app.remote
+                assert panel.mode=="settings" and panel.frame.winfo_ismapped()
+                assert panel.secret.get()!=preset["secret"]
+                snap("remote062")
+                with patch.object(panel.frame,"clipboard_clear"),patch.object(panel.frame,"clipboard_append") as copied:
+                    click("复制密钥")
+                    copied.assert_called_once_with(preset["secret"])
+                    click("复制连接信息")
+                    content=copied.call_args.args[0]
+                    assert content==preset["origin"]+"\n"+preset["secret"]
+                click("文件迁移")
+                click("查看迁移口令")
+                assert panel.mode=="code"
+                click("返回文件迁移")
+                with patch.object(panel.frame,"clipboard_clear"),patch.object(panel.frame,"clipboard_append") as copied:
+                    click("导出配置")
+                    assert panel.mode=="code" and len(list(base.glob("*.llrelay")))==1
+                    click("复制换机码")
+                    password=copied.call_args.args[0]
+                setup.clear()
+                code.clear()
+                app.page(2)
+                click("文件迁移")
+                click("导入配置")
+                assert panel.mode=="import"
+                with patch.object(panel.frame,"clipboard_get",return_value=password):
+                    click("粘贴")
+                click("核对地址")
+                click("取消")
+                assert not setup.path.exists()
+                click("导入配置")
+                with patch.object(panel.frame,"clipboard_get",return_value=password):
+                    click("粘贴")
+                click("核对地址")
+                click("确认导入")
+                assert setup.load()==preset and not host.record and not host.relay
+                setup.clear()
+                app.page(2)
+                with patch.object(panel.frame,"clipboard_get",return_value=content):
+                    click("粘贴连接信息")
+                assert panel.values()==preset and not setup.path.exists()
+                click("保存预设")
+                assert setup.load()==preset and not host.relay
+                panel.url.delete(0,"end")
+                panel.url.insert(0,"https://other.example.org")
+                click("保存预设")
+                assert setup.load()==preset and not host.relay
+                setup.clear()
+                app.page(2)
+                panel.url.insert(0,preset["origin"])
+                with patch.object(panel.frame,"clipboard_get",return_value=preset["secret"]):
+                    click("粘贴密钥")
+                click("保存预设")
+                assert setup.load()==preset and not host.relay
+                assert preset["secret"] not in app.history.get("1.0","end")
+                direct=Pairing(cache.with_name("relay-direct.bin"))
+                private={"origin":"https://1.2.3.4","secret":"LL1_"+"a"*64+"_"+"b"*43}
+                direct.save(private)
+                app.page(2)
+                root.update()
+                assert panel.values()==private and panel.current==private
+                assert panel.status.cget("text").startswith("自建中转")
+                with patch.object(panel.frame,"clipboard_clear"),patch.object(panel.frame,"clipboard_append") as copied:
+                    click("复制连接信息")
+                    combined=copied.call_args.args[0]
+                assert combined==private["origin"]+"\n"+private["secret"]
+                direct.clear()
+                app.page(2)
+                with patch.object(panel.frame,"clipboard_get",return_value=combined):
+                    click("粘贴连接信息")
+                assert panel.values()==private and private["secret"] not in panel.secret.get()
+                assert setup.load()==preset
+                print("PASS self-hosted preset priority, copy, paste and legacy preset preservation")
+                app.page(2)
+                root.geometry(f"{app.u(772)}x{app.u(505)}")
+                snap("remoteNarrow062")
+                assert panel.save_button.winfo_ismapped() and panel.message.winfo_ismapped()
+                root.geometry(f"{app.u(980)}x{app.u(650)}")
+                app.page(0)
+                print("PASS copy key, combined paste, separate paste, address change, file migration and unpaired preset")
                 app.connection.invoke()
                 root.update()
                 assert app.expanded and app.code.winfo_ismapped()
@@ -57,6 +154,15 @@ def check():
                 app.update_panel()
                 root.update()
                 assert not app.expanded
+                app.remote_button.invoke()
+                root.update()
+                assert panel.url.get()==preset["origin"] and panel.secret.get()!=preset["secret"]
+                with patch.object(host,"configure") as configured:
+                    click("保存并连接")
+                    assert configured.call_args[0][0]["secret"]==preset["secret"]
+                app.page(0)
+                root.update()
+                print("PASS local encrypted relay preset and in-window settings")
                 switch=next(w for w in app.entries.winfo_children()[0].winfo_children()
                             if isinstance(w,tk.Label) and str(w.cget("takefocus"))=="1")
                 switch.event_generate("<Button-1>")

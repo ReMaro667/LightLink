@@ -1,4 +1,4 @@
-"""One paired phone, multiple explicitly shared projects. No cloud relay."""
+"""One paired phone, multiple explicitly shared projects. Optional outbound relay."""
 import datetime as dt
 import hashlib
 import hmac
@@ -206,23 +206,30 @@ class Bridge:
                 log.info("Codex 已完成回复，已释放会话")
 
 
-def tls_context(ip):
-    key = ec.generate_private_key(ec.SECP256R1())
-    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "Local Codex")])
-    now = dt.datetime.now(dt.timezone.utc)
-    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
-            .serial_number(x509.random_serial_number()).public_key(key.public_key())
-            .not_valid_before(now-dt.timedelta(minutes=5)).not_valid_after(now+dt.timedelta(days=30))
-            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ip)]), critical=False)
-            .sign(key, hashes.SHA256()))
+def tls_context(ip, saved=None):
+    if saved:
+        key = serialization.load_pem_private_key(saved["key"].encode(), password=None)
+        cert = x509.load_pem_x509_certificate(saved["cert"].encode())
+    else:
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "Local Codex")])
+        now = dt.datetime.now(dt.timezone.utc)
+        cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+                .serial_number(x509.random_serial_number()).public_key(key.public_key())
+                .not_valid_before(now-dt.timedelta(minutes=5)).not_valid_after(now+dt.timedelta(days=5*365))
+                .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ip)]), critical=False)
+                .sign(key, hashes.SHA256()))
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    pem = cert.public_bytes(serialization.Encoding.PEM)
+    def private(encryption):
+        return key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, encryption)
     with tempfile.TemporaryDirectory() as d:
         path = Path(d)/"local.pem"
-        path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-                                            serialization.NoEncryption())+cert.public_bytes(serialization.Encoding.PEM))
-        ctx.load_cert_chain(path)
-    return ctx, cert
+        password = secrets.token_bytes(32).hex().encode()
+        path.write_bytes(private(serialization.BestAvailableEncryption(password))+pem)
+        ctx.load_cert_chain(path, password=password)
+    return ctx, cert, {"key":private(serialization.NoEncryption()).decode(), "cert":pem.decode()}
 
 
 def codex_name(root):
@@ -259,6 +266,7 @@ class Projects:
     def __init__(self):
         self.lock = threading.Lock()
         self.items = {}
+        self.seed = secrets.token_bytes(32)
         self.names = {}
         self.active = {}
         self.hidden = set()
@@ -273,7 +281,7 @@ class Projects:
             for key, existing in self.items.items():
                 if existing.root == root:
                     return key
-            key = secrets.token_hex(10)
+            key = hmac.digest(self.seed, os.fsencode(os.path.normcase(root)), "sha256").hex()[:20]
             self.items[key] = bridge or Bridge(root, self.reader)
             self.names[key] = label
             self.active[key] = 0
@@ -433,28 +441,87 @@ class Receipts:
 
 
 class SecureHost(ThreadingHTTPServer):
-    def __init__(self, ip, port, bridge):
-        self.context, self.cert = tls_context(ip)
+    def __init__(self, ip, port, bridge, *, store=None):
+        self.store = store
+        self.relay = None
+        self.record = None
+        try:
+            saved = store.load() if store else None
+            if saved and x509.load_pem_x509_certificate(saved["cert"].encode()).not_valid_after_utc <= dt.datetime.now(dt.timezone.utc):
+                log.warning("设备证书已到期，请重新扫码")
+                saved = None
+        except (ValueError, KeyError, OSError):
+            log.warning("当前用户无法读取配对记录，请确认 Windows 账号和 data 目录，或重新扫码")
+            saved = None
+        self.context, self.cert, self.identity = tls_context(ip, saved)
         self.projects = bridge if isinstance(bridge, Projects) else Projects()
+        if saved:
+            self.projects.seed = bytes.fromhex(saved["seed"])
         if isinstance(bridge, Bridge):
             self.projects.add(bridge.root, bridge)
         self.guard = threading.Lock()
         self.device = socket.gethostname()
-        super().__init__((str(ip), port), Api)
-        self.renew()
+        super().__init__((str(ip), saved["port"] if saved else port), Api)
+        self._reset()
+        if saved:
+            self.record = saved
+            self.token = saved["token"]
+            self.default = saved.get("default")
+            if saved.get("address") != str(ip):
+                log.warning("电脑地址已变化，未启用远程连接的手机需要解除配对后重新扫码")
+            log.info("已恢复配对，等待手机连接")
+
+    def server_bind(self):
+        if hasattr(socket,"SO_EXCLUSIVEADDRUSE"):
+            self.allow_reuse_address = False
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+    def _reset(self):
+        self.code = secrets.token_urlsafe(24)
+        self.expiry = time.monotonic()+300
+        self.token = None
+        self.record = None
+        self.receipts = Receipts()
+        self.last_seen = None
+        self.background = self.via_remote = False
+        self.old_phone_warned = False
+        self.default = None
+        self.payload = "|".join(["LC1", self.server_address[0], str(self.server_port),
+                        self.cert.fingerprint(hashes.SHA256()).hex(), self.code])
+        self.qr = pairing_matrix(self.payload)
 
     def renew(self):
         with self.guard:
-            self.code = secrets.token_urlsafe(24)
-            self.expiry = time.monotonic()+300
-            self.token = None
-            self.receipts = Receipts()
-            self.last_seen = None
-            self.background = False
-            self.default = None
-            self.payload = "|".join(["LC1", self.server_address[0], str(self.server_port),
-                            self.cert.fingerprint(hashes.SHA256()).hex(), self.code])
-            self.qr = pairing_matrix(self.payload)
+            if self.store and self.record:
+                self.store.clear()
+            self.stop_relay()
+            self._reset()
+
+    def configure(self, config):
+        with self.guard:
+            if not self.record or not self.store:
+                raise Problem(409, "请先在局域网扫码配对")
+            updated = dict(self.record, remote=config)
+            self.store.save(updated)
+            self.record = updated
+            self.stop_relay()
+            self.start_relay()
+
+    def start_relay(self):
+        if self.record and self.record.get("remote") and not self.relay:
+            from relay_client import Relay
+            self.relay = Relay(self, self.record["remote"])
+            self.relay.start()
+
+    def stop_relay(self):
+        old, self.relay = self.relay, None
+        if old:
+            old.stop()
+
+    def server_close(self):
+        self.stop_relay()
+        super().server_close()
 
     def dashboard_state(self):
         with self.guard:
@@ -462,10 +529,10 @@ class SecureHost(ThreadingHTTPServer):
             paired = self.token is not None
             age = None if self.last_seen is None else int(now-self.last_seen)
             remaining = max(0, int(self.expiry-now))
-            presence = ("waiting" if not paired else "idle" if age >= 60 and self.background
+            presence = ("waiting" if not paired else "idle" if age is None or (age >= 60 and self.background)
                         else "background" if self.background else "idle" if age >= 14 else "online")
             return {"device": self.device, "projects": self.projects.describe(local=True),
-                    "paired": paired, "age": age, "remaining": remaining, "presence":presence,
+                    "remote": self.via_remote, "paired": paired, "age": age, "remaining": remaining, "presence":presence,
                     "qr": self.qr if remaining and not paired else None}
 
     def get_request(self):
@@ -486,16 +553,27 @@ class SecureHost(ThreadingHTTPServer):
                     if key in self.projects.hidden or key not in self.projects.items:
                         raise Problem(403, "该项目已停止共享")
 
-    def dispatch(self, route, auth, data):
+    def dispatch(self, route, auth, data, *, relay=None):
         with self.guard:
+            if relay is not None and (relay is not self.relay or route == "/pair"):
+                raise Problem(401, "远程连接已关闭")
             if route == "/pair":
                 if (self.token or time.monotonic() > self.expiry
                         or not hmac.compare_digest(auth, "Bearer "+self.code)):
                     raise Problem(401, "二维码已过期或已使用，请在电脑端刷新配对码")
-                self.token = secrets.token_urlsafe(32)
+                token = secrets.token_urlsafe(32)
                 # Old clients can only address a single fixed project. Never reassign it.
                 rows = self.projects.describe()
                 self.default = rows[0]["id"] if len(rows) == 1 else None
+                if self.store:
+                    record = dict(self.identity, port=self.server_port, address=self.server_address[0],
+                                  token=token, default=self.default, seed=self.projects.seed.hex())
+                    try:
+                        self.store.save(record)
+                    except OSError as exc:
+                        raise Problem(503, "配对未保存，请检查电脑端 data 目录写入权限") from exc
+                    self.record = record
+                self.token = token
                 self.last_seen = time.monotonic()
                 return {"token": self.token}
             if not self.token or not hmac.compare_digest(auth, "Bearer "+self.token):
@@ -503,11 +581,22 @@ class SecureHost(ThreadingHTTPServer):
             self.last_seen = time.monotonic()
             if route == "/status":
                 self.background = data.get("background") is True
+                self.via_remote = relay is not None
+                settings = self.relay.phone if self.relay else None
+                if settings and "pin" in settings and data.get("directRelay") is not True:
+                    settings = None
+                    if not self.old_phone_warned:
+                        log.warning("请更新 Android 轻连到 0.7 以上，当前手机仅能通过局域网访问")
+                        self.old_phone_warned = True
             key = data.get("projectId", self.default)
             receipts = self.receipts
         if route == "/status":
             projects = self.projects.describe()
             result = {"device": self.device, "projects": projects, "syncVersion": 1}
+            if relay is None:
+                result["remote"] = settings
+            else:
+                result["lan"] = self.server_address[0]
             if "requestId" in data and any(row["id"] == key for row in projects):
                 result["receipt"] = receipts.lookup(key, data["requestId"])
             return result
