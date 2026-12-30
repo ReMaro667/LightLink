@@ -88,12 +88,30 @@ class SyncTests(unittest.TestCase):
         event("item/agentMessage/delta",turnId="other",delta="wrong")
         event("item/reasoning/textDelta",delta="private")
         event("item/completed",item={"id":"x","type":"commandExecution","text":"hidden"})
-        self.assertEqual(p.items(),[("userMessage","你好")])
+        prompt = dict(role="me", text="你好", turnId="one")
+        self.assertEqual(p.items(),[prompt])
+        event("item/started",item={"type":"agentMessage","id":"agent","phase":"partial_answer"})
         event("item/agentMessage/delta",delta="a")
         event("item/agentMessage/delta",delta="b")
-        self.assertEqual(p.items()[-1],("agentMessage","ab"))
-        event("item/completed",item={"type":"agentMessage","id":"agent","text":"final"})
-        self.assertEqual(p.items(),[("userMessage","你好"),("agentMessage","final")])
+        self.assertEqual(p.items()[-1],dict(role="codex", text="ab", turnId="one", phase="partial_answer"))
+        event("item/completed",item={"type":"agentMessage","id":"agent","text":"final","phase":"final_answer"})
+        self.assertEqual(p.items(),[prompt, dict(role="codex", text="final", turnId="one", phase="final_answer")])
+
+    def test_public_history_preserves_turns(self):
+        key = self.keys[0]
+        bridge = self.projects.items[key]
+        bridge.history = Mock(return_value={"turns": [
+            dict(id="a", items=[dict(type="userMessage", content=[dict(text="任务")]),
+                dict(type="reasoning", text="private"), dict(type="commandExecution", text="hidden"),
+                dict(type="agentMessage", phase="commentary", text="检查", extra="hidden"),
+                dict(type="agentMessage", phase="final_answer", text="**完成**")]),
+            dict(id="b", items=[dict(type="agentMessage", text="下一轮", phase="unknown")])]})
+        rows = self.post("read", projectId=key, id=str(uuid.uuid4()))["messages"]
+        self.assertEqual(rows, [
+            dict(turnId="a", role="me", text="任务"),
+            dict(turnId="a", role="codex", text="检查", phase="commentary"),
+            dict(turnId="a", role="codex", text="**完成**", phase="final_answer"),
+            dict(turnId="b", role="codex", text="下一轮")])
 
     def test_live_cycle(self):
         tid=str(uuid.uuid4())

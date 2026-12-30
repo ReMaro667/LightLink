@@ -24,7 +24,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from reportlab.graphics.barcode.qr import QrCodeWidget
-from sync_probe import Server, messages
+from sync_probe import Server
 
 log = logging.getLogger("lightlink")
 
@@ -64,12 +64,41 @@ class Reader:
                 raise
 
 
+def public_message(role, text, turn_id, phase=None):
+    row = {"role": role, "text": text}
+    if isinstance(turn_id, str) and turn_id:
+        row["turnId"] = turn_id
+    if role == "codex" and phase in ("commentary", "partial_answer", "final_answer"):
+        row["phase"] = phase
+    return row
+
+
+def public_history(thread):
+    """Only send chat text and grouping metadata, never raw App Server events."""
+    rows = []
+    for turn in reversed(thread["turns"]):
+        for item in reversed(turn["items"]):
+            kind = item["type"]
+            if kind not in ("userMessage", "agentMessage"):
+                continue
+            text = item.get("text") or "".join(c.get("text", "") for c in item.get("content", [])
+                                                if isinstance(c, dict))
+            if not text.strip():
+                continue
+            role = "me" if kind == "userMessage" else "codex"
+            rows.append(public_message(role, text, turn.get("id"), item.get("phase")))
+            if len(rows) == 100:
+                return rows[::-1]
+    return rows[::-1]
+
+
 class TurnPreview:
     """Ephemeral text for a phone-initiated turn. The final transcript stays authoritative."""
     def __init__(self, tid, turn_id, history, prompt):
         self.tid, self.turn_id = tid, turn_id
-        self.base = history[-99:] + [("userMessage", prompt)]
+        self.base = history[-99:] + [public_message("me", prompt, turn_id)]
         self.parts = {}
+        self.phases = {}
 
     def receive(self, event):
         params = event.get("params") or {}
@@ -80,14 +109,22 @@ class TurnPreview:
             key, delta = params.get("itemId"), params.get("delta")
             if isinstance(key,str) and isinstance(delta,str):
                 self.parts.setdefault(key,[]).append(delta)
+        elif method == "item/started":
+            item = params.get("item") or {}
+            if item.get("type") == "agentMessage" and isinstance(item.get("id"), str):
+                self.phases[item["id"]] = item.get("phase")
         elif method == "item/completed":
             item = params.get("item") or {}
             if (item.get("type") == "agentMessage" and isinstance(item.get("id"),str)
                     and isinstance(item.get("text"),str)):
                 self.parts[item["id"]] = [item["text"]]
+                if item.get("phase"):
+                    self.phases[item["id"]] = item["phase"]
 
     def items(self):
-        return (self.base + [("agentMessage","".join(parts)) for parts in self.parts.values()])[-100:]
+        rows = [public_message("codex", "".join(parts), self.turn_id, self.phases.get(key))
+                for key, parts in self.parts.items()]
+        return (self.base + [row for row in rows if row["text"].strip()])[-100:]
 
 
 class Bridge:
@@ -135,14 +172,13 @@ class Bridge:
             error = self.errors.get(tid, "")
             items = self.preview.items() if pending and self.preview else None
         if items is None:
-            items = messages(self.history(tid))
-        return {"messages": [{"role": "me" if role == "userMessage" else "codex", "text": body}
-                             for role, body in items[-100:]], "busy": pending, "error": error}
+            items = public_history(self.history(tid))
+        return {"messages": items, "busy": pending, "error": error}
 
     def start(self, tid, prompt):
         if not isinstance(prompt, str) or not 0 < len(prompt.strip()) <= 8000:
             raise Problem(400, "请输入 1 到 8000 字")
-        history = messages(self.history(tid)) if tid is not None else []
+        history = public_history(self.history(tid)) if tid is not None else []
         with self.lock:
             if self.busy:
                 raise Problem(409, "上一条请求仍在执行，请稍后再试")
@@ -187,7 +223,7 @@ class Bridge:
                     if turn.get("status") != "completed":
                         error = "本轮未完成，请在电脑上查看详情"
                     break
-                if event.get("method") in ("item/agentMessage/delta","item/completed"):
+                if event.get("method") in ("item/started","item/agentMessage/delta","item/completed"):
                     with self.lock:
                         self.preview.receive(event)
             writer.call("thread/unsubscribe", threadId=tid)

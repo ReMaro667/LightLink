@@ -62,9 +62,6 @@ final class Glyph extends View {
         case "moon":
             path.moveTo(-1,-9);path.cubicTo(-14,-6,-9,13,4,8);
             path.quadTo(8,6,9,2);path.cubicTo(0,5,-5,-4,-1,-9);c.drawPath(path,pen);break;
-        case "code":
-            line(c,-5,-5,-10,0);line(c,-10,0,-5,5);line(c,5,-5,10,0);line(c,10,0,5,5);
-            line(c,2,-8,-2,8);break;
         }
     }
 }

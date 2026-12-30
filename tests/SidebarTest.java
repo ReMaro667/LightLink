@@ -1,6 +1,9 @@
 package local.lightlink;
 
 import android.os.Looper;
+import android.text.Spanned;
+import android.text.style.*;
+import android.graphics.Typeface;
 import android.view.*;
 import android.widget.*;
 import org.json.*;
@@ -116,5 +119,81 @@ public class SidebarTest {
         assertEquals(2,a.body.getChildCount());
         assertTrue(a.send.isEnabled());
         assertTrue(a.scroll.getHeight()>200);
+    }
+
+    TextView findText(View v,String text){
+        if(v instanceof TextView&&((TextView)v).getText().toString().contains(text))return (TextView)v;
+        if(v instanceof ViewGroup){
+            ViewGroup group=(ViewGroup)v;
+            for(int i=0;i<group.getChildCount();i++){
+                TextView match=findText(group.getChildAt(i),text);
+                if(match!=null)return match;
+            }
+        }
+        return null;
+    }
+    @Test public void summaryTogglesNativeText()throws Exception{
+        a.computers=a.computers.remember("a","1");s.hide();settle();
+        String raw="开头\n<details><summary>验证记录</summary>**测试通过**</details>\n结尾";
+        JSONArray rows=new JSONArray().put(new JSONObject().put("role","codex").put("text",raw));
+        a.showChat(new JSONObject().put("messages",rows));settle();
+        assertNull(findText(a.body,"测试通过"));assertNotNull(findText(a.body,"结尾"));
+        ((View)findText(a.body,"验证记录").getParent()).performClick();settle();
+        assertEquals("测试通过",findText(a.body,"测试通过").getText().toString());
+    }
+    @Test public void turnKeepsExpandedProgressAcrossDelta()throws Exception{
+        a.computers=a.computers.remember("a","1");s.hide();settle();
+        JSONArray rows=new JSONArray();
+        rows.put(new JSONObject().put("role","me").put("text","测试").put("turnId","abc"));
+        rows.put(new JSONObject().put("role","codex").put("text","第一步").put("turnId","abc").put("phase","commentary"));
+        rows.put(new JSONObject().put("role","codex").put("text","下一步").put("turnId","abc"));
+        a.showChat(new JSONObject().put("messages",rows).put("busy",true).put("prefix","same"));settle();
+        assertEquals(2,a.body.getChildCount());
+        assertNull(findText(a.body,"第一步"));assertNotNull(findText(a.body,"下一步"));
+        View toggle=(View)findText(a.body,"任务过程").getParent();
+        assertTrue(toggle.performClick());settle();
+        assertTrue(findText(a.body,"第一步").isShown());
+        JSONObject last=new JSONObject().put("role","codex").put("text","**已完成**").put("turnId","abc").put("phase","final_answer");
+        a.showChat(new JSONObject().put("lastMessage",last).put("prefix","same"));settle();
+        assertEquals(2,a.body.getChildCount());
+        assertTrue(findText(a.body,"第一步").isShown());
+        TextView result=findText(a.body,"已完成");
+        Spanned rich=(Spanned)result.getText();
+        assertEquals("已完成",rich.toString());
+        assertEquals(Typeface.BOLD,rich.getSpans(0,3,StyleSpan.class)[0].getStyle());
+        ViewGroup header=(ViewGroup)findText(a.body,"Codex").getParent();
+        assertTrue(header.getChildAt(0) instanceof ImageView);
+        assertEquals(android.graphics.Color.BLACK,((ImageView)header.getChildAt(0)).getImageTintList().getDefaultColor());
+        ((View)findText(a.body,"任务过程").getParent()).performClick();settle();
+        assertFalse(findText(a.body,"第一步").isShown());assertTrue(result.isShown());
+        a.openChat("b","1","切换");
+        assertTrue(a.disclosures.isEmpty());
+    }
+
+    @Test @Config(qualifiers="w320dp-h568dp-night-mdpi")
+    public void nativeMarkdownAndCodeControls()throws Exception{
+        a.computers=a.computers.remember("a","1");s.hide();settle();
+        String md="## 标题\n\n- **粗体** &amp; `**字面**`\n- ~~删除~~\n\n> 引用\n\n"+
+                "| 名称 | 状态 |\n|---|---|\n| 电脑 | 正常 |\n\n~~~txt\n"+"**原样**\n".repeat(20)+"~~~";
+        JSONArray lines=new JSONArray().put(new JSONObject().put("role","codex").put("text",md));
+        a.showChat(new JSONObject().put("messages",lines));settle();
+        TextView heading=findText(a.body,"标题");
+        Spanned rich=(Spanned)heading.getText();
+        assertTrue(rich.toString().contains("•  粗体 & **字面**"));
+        assertEquals(2,rich.getSpans(0,rich.length(),StyleSpan.class).length);
+        assertEquals(1,rich.getSpans(0,rich.length(),StrikethroughSpan.class).length);
+        assertEquals(1,rich.getSpans(0,rich.length(),QuoteSpan.class).length);
+        assertNotNull(findText(a.body,"正常"));
+        ViewGroup header=(ViewGroup)findText(a.body,"Codex").getParent();
+        assertEquals(android.graphics.Color.WHITE,((ImageView)header.getChildAt(0)).getImageTintList().getDefaultColor());
+        View fold=(View)findText(a.body,"20 行").getParent();
+        assertTrue(fold.getWidth()>45);
+        assertFalse(findText(a.body,"**原样**").isShown());
+        fold.performClick();settle();
+        assertTrue(findText(a.body,"**原样**").isShown());
+        findText(a.body,"换行").performClick();settle();
+        assertNotNull(findText(a.body,"横滑"));
+        fold.performClick();settle();
+        assertFalse(findText(a.body,"**原样**").isShown());
     }
 }

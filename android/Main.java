@@ -56,7 +56,8 @@ public final class Main extends Activity {
     String resumeProject="",resumeThread="",resumeTitle="",resumeFilter="";
     TextView receiptNote;
     TextView jump;
-    final List<String> rendered=new ArrayList<>();
+    final List<ChatRows.Row> rendered=new ArrayList<>();
+    final Map<String,Boolean> disclosures=new HashMap<>();
     final Link.Transcript transcript=new Link.Transcript();
     boolean awaitingReceipt;
     volatile Link link;
@@ -110,7 +111,7 @@ public final class Main extends Activity {
     void pop(String s){Toast.makeText(this,s,Toast.LENGTH_LONG).show();}
     void reset(String name){
         generation++; screen=name; version=""; polling=false;loaded=false;busy=false;
-        rendered.clear();transcript.clear();
+        rendered.clear();transcript.clear();disclosures.clear();
         ui.removeCallbacks(refresh); ui.removeCallbacks(ping);stopCam(); preview=null;
         root=row(false);root.setBackgroundColor(BG);
         root.setPadding(dp(17),dp(6),dp(17),dp(9));
@@ -582,7 +583,7 @@ public final class Main extends Activity {
                         }
                     }
                     if(screen.equals("chat")&&!projects.containsKey(project)){
-                        loaded=false;version="";body.removeAllViews();rendered.clear();transcript.clear();updateJump();info.setText("");
+                        loaded=false;version="";body.removeAllViews();rendered.clear();transcript.clear();disclosures.clear();updateJump();info.setText("");
                     }else if(resume||changed)refresh();
                     paintStatus();
                     if(resume||changed||restore){
@@ -600,7 +601,7 @@ public final class Main extends Activity {
                     Connection next=code==401?Connection.EXPIRED:code==404?Connection.UPDATE:Connection.OFFLINE;
                     if(state!=next&&next==Connection.OFFLINE)pop("与电脑的连接已断开");
                     if(next==Connection.EXPIRED){
-                        projects.clear();invalidateIndex();body.removeAllViews();rendered.clear();transcript.clear();loaded=false;version="";
+                        projects.clear();invalidateIndex();body.removeAllViews();rendered.clear();transcript.clear();disclosures.clear();loaded=false;version="";
                         if(screen.equals("chat"))updateJump();
                         filter="";
                     }
@@ -712,58 +713,116 @@ public final class Main extends Activity {
         }
         return code;
     }
-    View codeBlock(ReplyParts.Part part){
+    // Defer creating hidden text views until the reader opens a section.
+    View disclosure(String title,String key,boolean initial,View content,Runnable populate){
+        LinearLayout toggle=row(true);
+        Glyph arrow=new Glyph(this,"chevron",GRAY,16,24,null,null);
+        toggle.addView(arrow,dp(24),dp(40));
+        toggle.addView(single(title,14,GRAY,true),flex());
+        toggle.setFocusable(true);
+        Runnable paint=()->{
+            boolean open=disclosures.getOrDefault(key,initial);
+            arrow.setRotation(open?0:-90);
+            toggle.setContentDescription((open?"收起":"展开")+title);
+            if(open&&populate!=null)populate.run();
+            content.setVisibility(open?View.VISIBLE:View.GONE);
+        };
+        paint.run();
+        toggle.setOnClickListener(v->{
+            disclosures.put(key,content.getVisibility()!=View.VISIBLE);
+            paint.run();
+            if(scroll!=null)scroll.post(this::updateJump);
+        });
+        return toggle;
+    }
+    View codeBlock(ReplyParts.Part part,String key){
         LinearLayout block=row(false);box(block,SUB,12);
         ((GradientDrawable)block.getBackground()).setStroke(dp(1),LINE);
-        LinearLayout header=row(true);
-        header.setPadding(dp(13),0,dp(4),0);
-        header.addView(single(part.language,13,GRAY,true),flex());
+        LinearLayout header=row(true),content=row(false);
+        header.setPadding(dp(4),0,dp(4),0);
+        int lines=1;
+        for(int i=0;i<part.text.length();i++)if(part.text.charAt(i)=='\n')lines++;
+        String title=part.language+(lines>1?" · "+lines+" 行":"");
+        View fold=disclosure(title,key,lines<=18&&part.text.length()<=1400,content,null);
+        header.addView(fold,flex());
         TextView wrap=label("换行",13,ACCENT,true);wrap.setGravity(Gravity.CENTER);
         header.addView(wrap,dp(54),dp(40));header.addView(copyButton("复制",part.text));
-        block.addView(header);divider(block);
+        block.addView(header);block.addView(content);divider(content);
         HorizontalScrollView pan=new HorizontalScrollView(this);
         TextView code=label("",14,INK,false);code.setTypeface(Typeface.MONOSPACE);code.setText(highlighted(part.text));
         code.setTextIsSelectable(true);code.setLineSpacing(dp(4),1f);
         code.setPadding(dp(13),dp(12),dp(13),dp(13));
-        pan.addView(code);block.addView(pan,new LinearLayout.LayoutParams(-1,-2));
-        wrap.setOnClickListener(v->{
+        pan.addView(code);content.addView(pan,new LinearLayout.LayoutParams(-1,-2));
+        String wrapKey=key+"/wrap";
+        Runnable change=()->{
             if(code.getParent()==pan){
-                pan.removeView(code);block.removeView(pan);
-                block.addView(code,new LinearLayout.LayoutParams(-1,-2));wrap.setText("横滑");
+                pan.removeView(code);content.removeView(pan);
+                content.addView(code,new LinearLayout.LayoutParams(-1,-2));wrap.setText("横滑");
             }else{
-                block.removeView(code);pan.addView(code,new FrameLayout.LayoutParams(-2,-2));
-                block.addView(pan,new LinearLayout.LayoutParams(-1,-2));wrap.setText("换行");
+                content.removeView(code);pan.addView(code,new FrameLayout.LayoutParams(-2,-2));
+                content.addView(pan,new LinearLayout.LayoutParams(-1,-2));wrap.setText("换行");
             }
+        };
+        if(disclosures.getOrDefault(wrapKey,false))change.run();
+        wrap.setOnClickListener(v->{
+            change.run();
+            disclosures.put(wrapKey,code.getParent()!=pan);
+            if(content.getVisibility()!=View.VISIBLE)fold.performClick();
         });
         return block;
     }
-    View messageView(JSONObject line)throws JSONException{
-        boolean me=line.getString("role").equals("me");
-        String raw=line.getString("text");
+    void renderSection(LinearLayout cell,List<ReplyParts.Part> parts,String prefix){
+        int index=0;
+        for(ReplyParts.Part part:parts){
+            if(index>0)gap(cell,10);
+            String key=prefix+"/"+index++;
+            if(part.code())cell.addView(codeBlock(part,key+"/code"));
+            else if(part.children!=null){
+                LinearLayout details=row(false);
+                details.setPadding(dp(12),0,dp(4),dp(6));
+                cell.addView(disclosure(part.text,key+"/details",part.open,details,()->{
+                    if(details.getChildCount()==0)renderSection(details,part.children,key);
+                }));
+                cell.addView(details);
+            }else new Markdown(this,cell).render(part.text);
+        }
+    }
+    void renderParts(LinearLayout cell,ChatRows.Row row,int from,int to){
+        for(int i=from;i<to;i++){
+            if(i>from)gap(cell,10);
+            renderSection(cell,ReplyParts.parse(row.parts.get(i)),row.key+"/"+i);
+        }
+    }
+    View messageView(ChatRows.Row line){
         LinearLayout cell=row(false);
-        if(me){
-            TextView text=label(raw,16,ON,false);text.setTextIsSelectable(true);text.setLineSpacing(dp(5),1f);
+        if(line.me){
+            TextView text=label(line.parts.get(0),16,ON,false);text.setTextIsSelectable(true);text.setLineSpacing(dp(5),1f);
             text.setPadding(dp(14),dp(12),dp(14),dp(12));box(text,USER,21);
             float r=dp(21),tail=dp(6);
             ((GradientDrawable)text.getBackground()).setCornerRadii(new float[]{r,r,r,r,tail,tail,r,r});
             LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-2,-2);
             lp.gravity=Gravity.END;lp.setMargins(dp(28),0,0,0);cell.addView(text,lp);
         }else{
-            LinearLayout byline=row(true);
-            Glyph mark=new Glyph(this,"code",17,BG,27,null,null);box(mark,INK,9);
-            byline.addView(mark,dp(27),dp(27));byline.addView(new Space(this),dp(8),1);
-            byline.addView(label("Codex",15,INK,true),flex());
-            byline.addView(copyButton("复制全文",raw));cell.addView(byline);
-            boolean first=true;
-            for(ReplyParts.Part part:ReplyParts.parse(raw)){
-                if(!first)gap(cell,10);
-                first=false;
-                if(part.code())cell.addView(codeBlock(part));
-                else{
-                    TextView text=label(part.text,16,INK,false);text.setTextIsSelectable(true);
-                    text.setLineSpacing(dp(6),1f);cell.addView(text);
-                }
+            if(line.header){
+                LinearLayout byline=row(true);
+                ImageView mark=new ImageView(this);
+                int icon=getResources().getIdentifier("blossom","drawable",getPackageName());
+                if(icon!=0)mark.setImageResource(icon);
+                mark.setImageTintList(android.content.res.ColorStateList.valueOf(dark?Color.WHITE:Color.BLACK));
+                mark.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                byline.addView(mark,dp(30),dp(30));byline.addView(new Space(this),dp(6),1);
+                byline.addView(label("Codex",15,INK,true),flex());
+                byline.addView(copyButton("复制全文",TextUtils.join("\n\n",line.answer)));cell.addView(byline);
             }
+            if(line.progress>0){
+                LinearLayout details=row(false);
+                details.setPadding(dp(12),dp(4),dp(6),dp(14));
+                cell.addView(disclosure("任务过程 · "+line.progress+" 条",line.key,false,details,()->{
+                    if(details.getChildCount()==0)renderParts(details,line,0,line.progress);
+                }));
+                cell.addView(details);gap(cell,4);
+            }
+            renderParts(cell,line,line.progress,line.parts.size());
         }
         gap(cell,16);return cell;
     }
@@ -771,7 +830,7 @@ public final class Main extends Activity {
         jump.setVisibility(body.getHeight()-scroll.getHeight()-scroll.getScrollY()>dp(110)?View.VISIBLE:View.GONE);
     }
     void showChat(JSONObject result)throws Exception{
-        JSONArray lines=transcript.apply(result);busy=result.optBoolean("busy");
+        List<ChatRows.Row> lines=ChatRows.group(transcript.apply(result));busy=result.optBoolean("busy");
         String err=result.optString("error","");
         info.setText(!err.isEmpty()?err:busy?"Codex 正在回复…":"");
         if(!loaded&&err.isEmpty())rememberThread();
@@ -779,16 +838,16 @@ public final class Main extends Activity {
         boolean bottom=rendered.isEmpty()||body.getHeight()-scroll.getHeight()-scroll.getScrollY()<dp(80);
         // Keep unchanged views, including selected text and the user's code wrapping choices.
         int common=0;
-        while(common<lines.length()&&common<rendered.size()
-                &&rendered.get(common).equals(lines.getJSONObject(common).toString()))common++;
-        if(common==lines.length()&&common==rendered.size())return;
+        while(common<lines.size()&&common<rendered.size()
+                &&rendered.get(common).same(lines.get(common)))common++;
+        if(common==lines.size()&&common==rendered.size())return;
         if(common<rendered.size()){
             body.removeViews(common,rendered.size()-common);
             rendered.subList(common,rendered.size()).clear();
         }
-        for(int i=common;i<lines.length();i++){
-            JSONObject line=lines.getJSONObject(i);
-            body.addView(messageView(line));rendered.add(line.toString());
+        for(int i=common;i<lines.size();i++){
+            ChatRows.Row line=lines.get(i);
+            body.addView(messageView(line));rendered.add(line);
         }
         int g=generation;
         scroll.post(()->{

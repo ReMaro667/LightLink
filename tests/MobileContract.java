@@ -11,7 +11,33 @@ public final class MobileContract {
     static void check(boolean ok,String desc){
         if(!ok)throw new AssertionError(desc);
     }
+    static void testTurns() throws Exception{
+        JSONArray lines=new JSONArray();
+        lines.put(new JSONObject().put("role","me").put("text","开始"));
+        lines.put(new JSONObject().put("role","codex").put("text","进度"));
+        lines.put(new JSONObject().put("role","codex").put("text","结果"));
+        lines.put(new JSONObject().put("role","me").put("text","继续"));
+        lines.put(new JSONObject().put("role","codex").put("text","结果"));
+        String original=lines.toString();
+        List<ChatRows.Row> rows=ChatRows.group(lines);
+        check(original.equals(lines.toString()),"presentation changed wire rows");
+        check(rows.size()==4&&rows.get(1).progress==1&&rows.get(3).header,"legacy boundaries");
+        for(int i=0;i<5;i++)lines.getJSONObject(i).put("turnId","T");
+        lines.getJSONObject(2).put("phase","final_answer");
+        lines.put(new JSONObject().put("role","codex").put("text","next").put("turnId","U"));
+        rows=ChatRows.group(lines);
+        check(rows.size()==5&&rows.get(1).header&&!rows.get(3).header&&rows.get(4).header,"steering and adjacent turns");
+        check(rows.get(1).answer.size()==3&&rows.get(1).progress==1,"copy includes task parts only");
+        lines.getJSONObject(1).put("phase","final_answer");
+        check(ChatRows.group(lines).get(1).progress==0,"multiple final chunks should stay visible");
+        lines.getJSONObject(1).put("phase","partial_answer");
+        check(ChatRows.group(lines).get(1).progress==0,"partial answer disappeared");
+    }
     static void testDrafts() throws Exception{
+        testTurns();
+        List<ReplyParts.Part> details=ReplyParts.parse("概述\n<details><summary>检查</summary>\n~~~text\n</details>\n~~~\n</details>\n结论");
+        check(details.size()==3&&!details.get(1).open&&details.get(1).children.get(0).text.equals("</details>"),"code in disclosure");
+        check(ReplyParts.parse("<details open><summary>说明</summary>内容</details>").get(0).open,"expanded disclosure");
         List<ReplyParts.Part> parts=ReplyParts.parse("例子\n\n```python\r\n  first()\r\n  second()\r\n```\r\n后续说明");
         check(parts.size()==3&&parts.get(1).language.equals("python"),"code language");
         check(parts.get(1).text.equals("  first()\r\n  second()"),"code whitespace");

@@ -2,11 +2,18 @@
 
 在 Android 手机上继续 Windows 电脑里的 Codex 对话。通过局域网扫码配对，按项目查看历史、追问或新建会话。
 
-**Windows x64 v0.7 · 手机版 v0.9（Android 8.0+）· 测试版**
+**Windows x64 v0.8 · 手机版 v0.10（Android 8.0+）· 测试版**
 
 一部手机可以保存多台电脑，点侧栏底部的电脑名切换。每台电脑仍只配对一部手机。电脑运行已登录的 Codex，手机通过 HTTPS 访问电脑上的轻连，局域网使用无需中转。外出使用需自行部署并开启[远程连接](relay/README.md)。本版只支持 Codex，不包含 OpenCode、远程审批、代码编辑和后台通知。
 
 [从源码构建](#从源码构建) · [使用说明](Windows使用说明.txt) · [测试记录](tests/verification-0.9.md)
+
+## 0.10 按回合阅读
+
+- 建议同时更新两端。手机覆盖安装同签名 APK。电脑等任务结束后退出轻连，替换 EXE，保留旁边的 data 文件夹。已有的 0.7 配对和中转可继续使用。
+- Windows 0.8 在公开消息上附带回合编号和可用的答复阶段。Android 0.10 每轮只显示一个 Codex 头像，「复制全文」保留这一轮收到的助手原文和 Markdown 格式。连接旧电脑时按用户消息分组，无法准确区分同一轮中途追加的指令。
+- 点「任务过程」查看早先的进度。最新一段保持可见，标记为分段答复或最终答复的正文默认展开。不传输内部推理、原始工具调用和终端日志。助手头像使用 [ChatGPT 网页图标](https://chatgpt.com/)中的 [OpenAI 花结](https://openai.com/brand/)，仅用于标识消息来源。轻连是独立项目。
+- 手机上本地排版标题、粗体、斜体、列表、引用、行内代码、删除线和表格。链接显示地址，不自动访问。支持单层 details 和 summary 折叠。超过 18 行或 1400 个字符的围栏代码默认收起，点语言栏展开，仍可单独复制或切换换行。过长或复杂的段落回退为原文。
 
 ## 0.9 直接续聊
 
@@ -74,6 +81,7 @@
 | Android SDK Build Tools 35 | `.tools/android-15/` 下直接包含 aapt2.exe、zipalign.exe 和 lib 目录 |
 | Android SDK Platform 35 | `.tools/android-35/android.jar` |
 | [ZXing Core](https://github.com/zxing/zxing) 3.5.3 | `.tools/zxing.jar` |
+| [CommonMark Java](https://github.com/commonmark/commonmark-java) 0.24.0、表格与删除线扩展 | 构建脚本从 Maven Central 下载缺少的 JAR 到 .tools，校验 SHA-256。后续可离线构建。 |
 
 ```powershell
 .\build.ps1
@@ -112,7 +120,7 @@
 
 - 0.5 本地回归使用模拟项目和事件。网络测试使用隔离的 HTTPS 服务，不启用 LIVE_CODEX。Windows 可在 PowerShell 7 里运行 `./tests/run-windows.ps1 -Window -Wire`，省略开关时只运行回环测试和离线 Java 用例。需要本地构建依赖和 .tools/json-test.jar。详见 [0.5 检查记录](tests/verification-0.5.md)。
 - Python 回归运行 `python -B -m unittest test_bridge test_sync test_remote`。Windows 界面回归在项目根目录将 PYTHONPATH 设为当前目录，再运行 `python -B tests/windows_smoke.py`。
-- Java 端回归使用 JDK 17 与已有 .tools/json-test.jar。编译 tests/MobileContract.java、android/Link.java、android/Remote.java、android/ComputerBook.java、android/ThreadIndex.java、android/DraftBook.java、android/ReplyParts.java 到 .tools/wire，再运行 `python -B tests/mobile_contract.py java`。它会在本机私有地址短暂提供模拟项目，检查客户端和电脑端的实际通信。
+- Java 端回归使用 JDK 17 与已有 .tools/json-test.jar。编译 tests/MobileContract.java、android/Link.java、android/Remote.java、android/ComputerBook.java、android/ThreadIndex.java、android/DraftBook.java、android/ReplyParts.java、android/ChatRows.java 到 .tools/wire，再运行 `python -B tests/mobile_contract.py java`。它会在本机私有地址短暂提供模拟项目，检查客户端和电脑端的实际通信。
 - 0.4.1 Windows 将配对和手机状态合并到共享项目页，采用抗锯齿图标和纯黑日志面板。已有 Android 0.4 无需更新。
 - 0.4 已验证 Windows 原生界面、项目开关、隐藏后访问限制和缓存恢复。Java 客户端使用模拟会话与 Windows 服务联调，通过排序、隐藏与恢复测试。Android APK 编译和签名通过，尚未在真机上检查界面。
 - 0.3 已检查打包版窗口、自检对话框和监听端口，测试了原生窗口项目管理、运行日志、后台状态和名称回退。Android 端编译和签名通过，未在手机上实测熄屏行为。

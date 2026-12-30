@@ -21,7 +21,7 @@ try {
     if (!$jdk) {$jdk=$env:JAVA_HOME}
     if (!$jdk -or !(Test-Path .tools\json-test.jar)) {throw "Need JDK 17 and .tools/json-test.jar for JVM tests"}
     New-Item -ItemType Directory -Force .tools\wire | Out-Null
-    Invoke-LightLinkTest "$jdk\bin\javac.exe" -encoding UTF-8 -cp .tools\json-test.jar -d .tools\wire android\Link.java android\Remote.java android\ComputerBook.java android\ThreadIndex.java android\DraftBook.java android\ReplyParts.java tests\MobileContract.java
+    Invoke-LightLinkTest "$jdk\bin\javac.exe" -encoding UTF-8 -cp .tools\json-test.jar -d .tools\wire android\Link.java android\Remote.java android\ComputerBook.java android\ThreadIndex.java android\DraftBook.java android\ReplyParts.java android\ChatRows.java tests\MobileContract.java
     if ($Wire) {
         Invoke-LightLinkTest $python -B tests\mobile_contract.py "$jdk\bin\java.exe"
     } else {
