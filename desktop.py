@@ -131,7 +131,9 @@ class Window:
         root.configure(bg=BG)
         root.geometry(f"{min(u(980),root.winfo_screenwidth()-40)}x{min(u(650),root.winfo_screenheight()-85)}")
         root.minsize(u(772),u(505))
-        root.protocol("WM_DELETE_WINDOW", self.quit)
+        self.tray = None
+        self.was_maximized = False
+        root.protocol("WM_DELETE_WINDOW", self.hide)
         root.report_callback_exception = self.callback_error
         icon = (Path(sys._MEIPASS)/"LightLink.ico" if getattr(sys,"frozen",False)
                 else Path(__file__).parent/".tools"/"windows"/"LightLink.ico")
@@ -155,7 +157,7 @@ class Window:
             tab.config(anchor="w",font=self.font(15,True),pady=u(11),compound="left",text="  "+title)
             tab.pack(fill="x",padx=u(14),pady=u(4))
             self.tabs.append(tab)
-        self.text(sidebar,"代码只读    ·    v0.8",12,MUTED).pack(side="bottom",anchor="w",padx=u(23),pady=u(21))
+        self.text(sidebar,"代码只读    ·    v0.9",12,MUTED).pack(side="bottom",anchor="w",padx=u(23),pady=u(21))
         self.body=tk.Frame(root,bg=WHITE)
         self.body.pack(fill="both",expand=True)
         footer = tk.Frame(self.body,bg=WHITE)
@@ -175,6 +177,12 @@ class Window:
         root.bind("<Control-l>",lambda e:self.page(1))
         root.bind("<Control-o>",lambda e:self.add() if self.panel else None)
         root.bind("<Control-f>",lambda e:self.show_search())
+        if sys.platform == "win32":
+            from windows_tray import Tray
+            try:
+                self.tray = Tray(root, dashboard.project_file(), icon, self.restore, self.quit)
+            except OSError as exc:
+                log.warning("系统托盘暂不可用 · %s", exc)
         self.start()
         self.tick()
 
@@ -629,11 +637,43 @@ class Window:
         log.warning(text)
         messagebox.showwarning("轻连",text,parent=self.root)
 
+    def hide(self):
+        if self.ending:
+            return
+        if not self.tray or not self.tray.available:
+            if messagebox.askyesno("轻连", "系统托盘暂不可用。要退出轻连并停止手机连接吗？"
+                                   "\n选「否」将最小化到任务栏。", parent=self.root):
+                self.quit()
+            else:
+                self.root.iconify()
+            return
+        self.was_maximized = self.root.state() == "zoomed"
+        self.root.withdraw()
+        log.info("已隐藏至系统托盘，服务继续运行")
+
+    def restore(self):
+        if self.ending:
+            return
+        hidden = self.root.state() == "withdrawn"
+        self.root.deiconify()
+        if hidden and self.was_maximized:
+            self.root.state("zoomed")
+        self.root.lift()
+        self.root.focus_force()
+        if self.tray:
+            from windows_tray import foreground
+            foreground(int(self.root.frame(), 16))
+
     def quit(self):
+        if self.ending:
+            return
         if self.panel and any(p["busy"] for p in self.panel.state()["projects"]):
+            self.restore()
             if not messagebox.askyesno("退出轻连","仍有会话正在回复。确定要中断并退出吗？",parent=self.root):
                 return
         self.ending=True
+        if self.tray:
+            self.tray.close()
         self.root.withdraw()
         if self.panel:
             host=self.panel.host
@@ -646,6 +686,13 @@ class Window:
 
 def launch(projects,ip):
     ctypes.windll.user32.SetProcessDPIAware()
+    from windows_tray import restore_existing
+    if not projects and not ip and restore_existing(dashboard.project_file()):
+        return
     root=tk.Tk()
     window=Window(root,projects,ip)
-    root.mainloop()
+    try:
+        root.mainloop()
+    finally:
+        if window.tray:
+            window.tray.close()

@@ -1,7 +1,9 @@
 """Isolated Windows GUI test. Only uses loopback, a fake project list and a disposable cache."""
 import ctypes
+import http.client
 import ipaddress
 import json
+import ssl
 from pathlib import Path
 import tempfile
 import time
@@ -10,6 +12,74 @@ from unittest.mock import patch
 from PIL import ImageGrab
 
 import desktop
+import windows_tray as tray
+from cryptography.hazmat.primitives import serialization
+
+
+def check_tray(app, cache, auth):
+    root = app.root
+    host = app.panel.host
+    assert app.tray and app.tray.available
+    hwnd = app.tray.data.hWnd
+    assert tray.find("Static", tray.owner_name(cache)) == hwnd
+    assert not tray.restore_existing(cache.with_name("other.json"))
+
+    def hide():
+        assert tray.post(int(root.frame(), 16), 0x10, 0, 0)  # WM_CLOSE on the actual Tk window
+        root.update()
+        assert root.state() == "withdrawn" and not app.ending
+
+    def activate(event):
+        assert tray.post(hwnd, tray.WM_TRAY, 0, (1 << 16) | event)
+        settle()
+        assert root.winfo_viewable()
+
+    def settle():
+        root.update()
+        time.sleep(.15)
+        root.update()
+
+    hide()
+    pem = host.cert.public_bytes(serialization.Encoding.PEM).decode()
+    conn = http.client.HTTPSConnection("127.0.0.1", host.server_port, timeout=4,
+                                      context=ssl.create_default_context(cadata=pem))
+    try:
+        conn.request("POST", "/status", "{}", {"Authorization": auth})
+        result = conn.getresponse()
+        assert result.status == 200 and len(json.loads(result.read())["projects"]) == 3
+    finally:
+        conn.close()
+    activate(tray.WM_LBUTTONUP)
+    hide()
+    assert tray.restore_existing(cache)
+    settle()
+    assert root.winfo_viewable() and app.panel.host is host
+    hide()
+    tray.notify(tray.NIM_DELETE, app.tray.data)
+    assert tray.post(hwnd, tray.taskbar_created, 0, 0)
+    settle()
+    assert app.tray.available and root.state() == "withdrawn"
+    with patch.object(tray, "popup", return_value=tray.OPEN):
+        activate(tray.WM_CONTEXTMENU)
+    state = app.panel.state()
+    state["projects"][0]["busy"] = True
+    with patch.object(app.panel, "state", return_value=state), \
+         patch.object(desktop.messagebox, "askyesno", return_value=False) as confirm, \
+         patch.object(tray, "popup", return_value=tray.EXIT):
+        hide()
+        confirm.assert_not_called()
+        activate(tray.WM_CONTEXTMENU)
+        confirm.assert_called_once()
+        assert not app.ending
+    root.state("zoomed")
+    settle()
+    for event in (tray.NIN_SELECT, tray.NIN_KEYSELECT, tray.WM_LBUTTONUP):
+        hide()
+        activate(event)
+        assert root.state() == "zoomed"
+    root.state("normal")
+    settle()
+    print("PASS tray: close, HTTPS while hidden, restore, relaunch, Explorer restart and cancel busy exit")
 
 
 def check():
@@ -154,6 +224,7 @@ def check():
                 app.update_panel()
                 root.update()
                 assert not app.expanded
+                check_tray(app, cache, auth)
                 app.remote_button.invoke()
                 root.update()
                 assert panel.url.get()==preset["origin"] and panel.secret.get()!=preset["secret"]
@@ -216,6 +287,11 @@ def check():
                 root.update()
                 assert app.expanded and app.code.winfo_ismapped()
                 print("PASS native: project filter, missing path retry, visibility, logs, connection and QR")
+                app.hide()
+                with patch.object(tray, "popup", return_value=tray.EXIT):
+                    app.tray.menu()
+                assert app.ending and not tray.restore_existing(cache) and host.socket.fileno() == -1
+                print("PASS tray: explicit exit releases icon and listening socket")
             finally:
                 app.quit()
 
