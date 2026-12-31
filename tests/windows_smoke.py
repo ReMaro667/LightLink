@@ -231,6 +231,12 @@ def check():
                 shared=host.dispatch("/status",auth,{})["projects"]
                 assert len(shared)==4 and shared[-1]["engine"]=="opencode"
                 assert shared[-1]["id"]!=shared[0]["id"] and "OpenCode" in shared[-1]["name"]
+                project=app.panel.state()["projects"][-1]
+                app.change_access(project)
+                assert host.dispatch("/status",auth,{})["projects"][-1]["writable"]
+                assert json.loads(cache.read_text("utf8"))["writeEnabled"]==[project["id"]]
+                app.change_access(app.panel.state()["projects"][-1])
+                assert not host.dispatch("/status",auth,{})["projects"][-1]["writable"]
                 app.remove(shared[-1]["id"])
                 assert host.dispatch("/status",auth,{})["projects"]==shared[:-1]
                 print("PASS native: add and remove OpenCode alongside Codex")

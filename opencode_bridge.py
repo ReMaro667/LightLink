@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from link_error import Problem
+from approvals import Gate, in_project
 
 log = logging.getLogger("lightlink")
 SESSION = re.compile(r"ses_[A-Za-z0-9_-]{1,128}")
@@ -74,7 +75,9 @@ class LocalServer:
             try:
                 config = json.loads(env.get("OPENCODE_CONFIG_CONTENT") or "{}")
                 config["permission"] = READ_ONLY
-                config.setdefault("agent", {}).setdefault("plan", {})["permission"] = READ_ONLY
+                agents = config.setdefault("agent", {})
+                agents.setdefault("plan", {})["permission"] = READ_ONLY
+                agents.setdefault("build", {})["permission"] = dict(READ_ONLY, edit="ask", bash="ask")
             except (ValueError, TypeError, AttributeError):
                 raise Problem(503, "请检查电脑的 OPENCODE_CONFIG_CONTENT 配置")
             env.update(OPENCODE_SERVER_USERNAME="opencode", OPENCODE_SERVER_PASSWORD=password,
@@ -110,6 +113,8 @@ class LocalServer:
                 raise Problem(404, "OpenCode 会话不存在或已移除")
             if response.status == 409:
                 raise Problem(409, "OpenCode 会话正在使用，请稍后再试")
+            if response.status == 204:
+                return True
             if response.status != 200:
                 raise Problem(502, "OpenCode 请求失败，请检查电脑端版本、配置和模型")
             return json.load(response)
@@ -157,10 +162,11 @@ class OpenCode:
         self.lock = threading.Lock()
         self.busy = None
         self.errors = {}
+        self.gate = Gate()
 
     def close(self):
         # The project registry owns the shared process.
-        pass
+        self.gate.cancel()
 
     def api(self, route, body=None, **kwargs):
         return self.server.request(self.root, route, body, **kwargs)
@@ -200,21 +206,26 @@ class OpenCode:
             error = "OpenCode 回复失败，请检查电脑端的模型和登录状态"
         return {"messages":transcript(messages), "busy":busy, "error":error}
 
-    def verify_plan(self):
+    def verify_agent(self, writable):
         agents = self.api("/agent")
-        plan = next((a for a in agents if a.get("name")=="plan"), {})
+        agent = "build" if writable else "plan"
+        plan = next((a for a in agents if a.get("name")==agent), {})
         rules = plan.get("permission") or []
         # OpenCode applies later matching rules first. Require a catch-all deny and
         # reject any subsequent tool grants other than the read-only subset.
         restricted = False
+        asks = set()
         for rule in rules:
             name, action = rule.get("permission"), rule.get("action")
             if name=="*" and rule.get("pattern")=="*" and action=="deny":
                 restricted = True
+                asks.clear()
+            elif writable and name in ("edit","bash") and action=="ask" and rule.get("pattern")=="*":
+                asks.add(name)
             elif action!="deny" and name not in ("read","glob","grep","list","external_directory"):
                 restricted = False
-        if not restricted:
-            raise Problem(409, "无法确认 OpenCode 的只读权限，请检查电脑端配置")
+        if not restricted or (writable and asks!={"edit","bash"}):
+            raise Problem(409, "无法确认 OpenCode 的工具权限，请检查电脑端配置")
 
     def start(self, tid, prompt):
         if not isinstance(prompt,str) or not 0<len(prompt.strip())<=8000:
@@ -224,7 +235,8 @@ class OpenCode:
         try:
             if self.busy:
                 raise Problem(409, "OpenCode 正在回复，请稍后再试")
-            payload = {"agent":"plan", "parts":[{"type":"text","text":prompt}]}
+            gate = self.gate
+            payload = {"agent":"build" if gate.writable else "plan", "parts":[{"type":"text","text":prompt}]}
             if tid is not None:
                 session = self.check(tid)
                 if self.active(self.api("/session/status"), tid):
@@ -239,7 +251,9 @@ class OpenCode:
                     model = info.get("model") if info["role"]=="user" else info
                     if model and model.get("modelID") and model.get("providerID"):
                         payload["model"] = {k:model[k] for k in ("modelID","providerID")}
-            self.verify_plan()
+            self.verify_agent(gate.writable)
+            if gate.cancelled:
+                raise Problem(409, "项目授权已失效")
             if tid is None:
                 session = self.api("/session", {"title":prompt.strip().splitlines()[0][:64]})
                 if not self.matches(session):
@@ -248,7 +262,7 @@ class OpenCode:
             self.errors.pop(tid, None)
             self.busy = tid
             try:
-                threading.Thread(target=self._finish, args=(tid,payload), daemon=True).start()
+                threading.Thread(target=self._finish, args=(tid,payload,gate), daemon=True).start()
             except RuntimeError:
                 self.busy = None
                 raise Problem(503, "无法启动 OpenCode 回复")
@@ -256,8 +270,51 @@ class OpenCode:
         finally:
             self.lock.release()
 
-    def _finish(self, tid, payload):
+    def _permission(self, tid, request, gate):
+        kind = request.get("permission")
+        metadata = request.get("metadata") or {}
+        if kind=="bash":
+            return gate.ask(tid, "执行命令", metadata.get("command"), metadata.get("description"), self.root)
+        if kind=="edit":
+            paths = request.get("patterns") or []
+            if not paths or not all(in_project(self.root,p) for p in paths):
+                return False
+            diff = metadata.get("diff")
+            if not isinstance(diff,str) or not diff.strip():
+                return False
+            return gate.ask(tid, "修改文件", "\n".join(paths)+"\n\n"+diff, cwd=self.root)
+        return False
+
+    def _watch(self, tid, gate, stopped):
+        # Permission requests belong to the OpenCode server, not its entire session database.
+        while not stopped.wait(.45):
+            try:
+                requests = self.api("/permission",timeout=5)
+                for request in requests:
+                    if stopped.is_set() or request.get("sessionID")!=tid:
+                        continue
+                    key = request.get("id","")
+                    if not re.fullmatch(r"per_[A-Za-z0-9_-]{1,128}",key):
+                        continue
+                    approved = self._permission(tid,request,gate)
+                    if stopped.is_set():
+                        return
+                    answer = "once" if approved and not gate.cancelled else "reject"
+                    self.api("/permission/"+key+"/reply",{"reply":answer},timeout=5)
+            except (Problem, TypeError, ValueError, KeyError):
+                if not stopped.is_set():
+                    self.errors[tid] = "OpenCode 审批失败，已请求停止本轮"
+                    try:
+                        self.api("/session/"+tid+"/abort",{},timeout=5)
+                    except Problem:
+                        pass
+                return
+
+    def _finish(self, tid, payload, gate):
+        stopped = threading.Event()
         try:
+            if gate.writable:
+                threading.Thread(target=self._watch,args=(tid,gate,stopped),daemon=True).start()
             result = self.api("/session/"+tid+"/message", payload, timeout=1800)
             if result["info"].get("error"):
                 self.errors[tid] = "OpenCode 回复失败，请检查电脑端的模型和登录状态"
@@ -265,4 +322,6 @@ class OpenCode:
             self.errors[tid] = "OpenCode 回复中断，请先核对会话再重试"
             log.warning("OpenCode 回复中断 · %s", type(exc).__name__)
         finally:
+            stopped.set()
+            gate.dismiss()
             self.busy = None

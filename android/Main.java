@@ -54,7 +54,10 @@ public final class Main extends Activity {
     final Handler ui=new Handler(Looper.getMainLooper());
     final DraftBook drafts=new DraftBook();
     String resumeProject="",resumeThread="",resumeTitle="",resumeFilter="";
-    TextView receiptNote;
+    TextView receiptNote,accessNote,review;
+    JSONObject pendingReview;
+    Dialog reviewSheet;
+    boolean deciding;
     TextView jump;
     final List<ChatRows.Row> rendered=new ArrayList<>();
     final Map<String,Boolean> disclosures=new HashMap<>();
@@ -110,6 +113,7 @@ public final class Main extends Activity {
     void gap(LinearLayout l,int h){l.addView(new Space(this),-1,dp(h));}
     void pop(String s){Toast.makeText(this,s,Toast.LENGTH_LONG).show();}
     void reset(String name){
+        clearReview();deciding=false;
         generation++; screen=name; version=""; polling=false;loaded=false;busy=false;
         rendered.clear();transcript.clear();disclosures.clear();
         ui.removeCallbacks(refresh); ui.removeCallbacks(ping);stopCam(); preview=null;
@@ -156,6 +160,8 @@ public final class Main extends Activity {
         banner=label("",14,WARN,true);box(banner,ALERT,12);
         banner.setPadding(dp(13),dp(10),dp(13),dp(10));
         banner.setOnClickListener(v->sidebar.show(online()?Sidebar.Fold.NONE:Sidebar.Fold.COMPUTERS));root.addView(banner);
+        review=button("",false,v->showReview());
+        review.setVisibility(View.GONE);root.addView(review);
         headline=single(title,13,GRAY,false);headline.setGravity(Gravity.CENTER);
         headline.setPadding(0,dp(13),0,dp(10));root.addView(headline);
         info=label("",13,GRAY,false);info.setGravity(Gravity.CENTER);root.addView(info);
@@ -494,9 +500,100 @@ public final class Main extends Activity {
         forget.setTextColor(WARN);box(forget,ALERT,13);buttons.addView(forget,flex());
         content.addView(buttons);
     }
+    boolean writable(){
+        JSONObject current=projects.get(project);
+        return current!=null&&current.optBoolean("writable");
+    }
+    void clearReview(){
+        if(pendingReview!=null)version="";
+        pendingReview=null;
+        if(reviewSheet!=null){
+            if(sheet==reviewSheet)closeSheet();
+            reviewSheet=null;
+        }
+    }
+    String waitingProject(){
+        for(Map.Entry<String,JSONObject> entry:projects.entrySet()){
+            JSONObject p=entry.getValue();
+            if(!p.isNull("approvalThread")&&!p.optString("approvalThread").isEmpty()&&
+                    !(screen.equals("chat")&&entry.getKey().equals(project)&&p.optString("approvalThread").equals(tid)))
+                return entry.getKey();
+        }
+        return "";
+    }
+    void paintReview(){
+        if(!online()||!writable())clearReview();
+        String other=waitingProject();
+        boolean here=pendingReview!=null;
+        review.setVisibility(online()&&(here||!other.isEmpty())?View.VISIBLE:View.GONE);
+        enable(review,!deciding&&!sending);
+        if(here)review.setText(deciding?"正在提交审批…":"待审批 · "+pendingReview.optString("kind")+"    查看");
+        else if(!other.isEmpty())review.setText("待审批 · "+projects.get(other).optString("name")+"    前往");
+    }
+    void showReview(){
+        if(!online()||deciding||sending)return;
+        if(pendingReview==null){
+            String key=waitingProject();
+            if(!key.isEmpty()){
+                String id=projects.get(key).optString("approvalThread");
+                String name="待审批会话";
+                for(JSONObject item:index.rows)if(key.equals(item.optString("projectId"))&&id.equals(item.optString("id")))
+                    name=item.optString("title",name);
+                saveDraft();openChat(key,id,name);
+            }
+            return;
+        }
+        JSONObject request=pendingReview;
+        LinearLayout content=sheet("审批"+request.optString("kind"));reviewSheet=sheet;
+        content.addView(label(machine+" · "+projectName()+" · "+assistantName(project),14,GRAY,true));
+        gap(content,10);
+        content.addView(label("仅对本次操作生效。请求发出 2 分钟后自动拒绝。",14,GRAY,false));
+        if("执行命令".equals(request.optString("kind"))){
+            gap(content,6);
+            content.addView(label("命令可能访问网络或修改项目外的文件，请核对完整命令。",14,WARN,true));
+        }
+        String cwd=request.optString("cwd");
+        if(!cwd.isEmpty()){gap(content,10);content.addView(label("工作目录\n"+cwd,13,GRAY,false));}
+        String reason=request.optString("reason");
+        if(!reason.isEmpty()){gap(content,10);content.addView(label("工具说明\n"+reason,14,INK,false));}
+        gap(content,12);
+        TextView details=label(request.optString("detail"),14,INK,false);
+        details.setTypeface(Typeface.MONOSPACE);details.setTextIsSelectable(true);
+        details.setTextDirection(View.TEXT_DIRECTION_LTR);
+        details.setPadding(dp(12),dp(12),dp(12),dp(12));box(details,SUB,10);
+        content.addView(details);gap(content,16);
+        LinearLayout buttons=row(true);
+        buttons.addView(button("拒绝",false,v->decide(request,false)),flex());
+        buttons.addView(new Space(this),dp(10),1);
+        TextView once=button("仅允许这次",true,v->decide(request,true));
+        once.setFilterTouchesWhenObscured(true);
+        buttons.addView(once,flex());content.addView(buttons);
+    }
+    void decide(JSONObject request,boolean allow){
+        if(deciding||request!=pendingReview||!online()||!writable()||!tid.equals(request.optString("threadId")))return;
+        deciding=true;closeSheet();paintReview();
+        Link server=link;String key=project,id=tid;int g=generation;
+        net.execute(()->{
+            String failure="";
+            try{
+                server.post("approval",new JSONObject().put("projectId",key).put("id",id)
+                    .put("approvalId",request.getString("id")).put("decision",allow?"once":"reject"));
+            }catch(Link.Rejected e){failure=e.getMessage();}
+            catch(Exception e){failure="未能确认审批结果，请核对会话。不会自动重发。";}
+            String problem=failure;
+            ui.post(()->{
+                if(g!=generation||server!=link)return;
+                deciding=false;
+                if(request==pendingReview)clearReview();
+                if(!problem.isEmpty())pop(problem);
+                version="";paintStatus();refresh();ping();
+            });
+        });
+    }
     void paintStatus(){
         if(!connectedPage())return;
         boolean chat=screen.equals("chat"),known=projects.containsKey(project);
+        paintReview();
         deviceName.setText(chat&&known?projectName():"轻连");
         badge.setText(statusLabel(machine+" · "+connectionText()));
         badge.setTextColor(online()?GRAY:statusColor());
@@ -508,6 +605,8 @@ public final class Main extends Activity {
         sidebar.refresh(false);
         if(chat){
             headline.setText(title);
+            accessNote.setText(writable()?"项目读写 · 手机审批":"代码只读");
+            accessNote.setTextColor(writable()?ACCENT:GRAY);
             boolean uncertain=drafts.pending(draftKey())!=null&&!sending;
             receiptNote.setVisibility(uncertain&&known?View.VISIBLE:View.GONE);
             if(uncertain)receiptNote.setText(awaitingReceipt?"正在核对发送结果，消息不会自动重发":"未能确认送达，请先检查会话，避免重复发送");
@@ -682,7 +781,7 @@ public final class Main extends Activity {
         send=new Glyph(this,"send",19,ON,36,"发送",v->send());box(send,PRIMARY,19);
         field.addView(send,dp(36),dp(36));
         compose.addView(field,flex());root.addView(compose);
-        TextView hint=label("代码只读",12,GRAY,false);hint.setGravity(Gravity.CENTER);gap(root,5);root.addView(hint);
+        accessNote=label("",12,GRAY,false);accessNote.setGravity(Gravity.CENTER);gap(root,5);root.addView(accessNote);
         if(id.isEmpty()){
             TextView intro=label("在"+projectName()+"中开始",19,INK,true);intro.setGravity(Gravity.CENTER);
             gap(body,75);body.addView(intro);gap(body,9);
@@ -841,8 +940,14 @@ public final class Main extends Activity {
     }
     void showChat(JSONObject result)throws Exception{
         List<ChatRows.Row> lines=ChatRows.group(transcript.apply(result));busy=result.optBoolean("busy");
+        JSONObject approval=result.optJSONObject("approval");
+        if(approval==null||!tid.equals(approval.optString("threadId"))||approval.optString("id").isEmpty()){
+            clearReview();
+        }else if(pendingReview==null||!approval.optString("id").equals(pendingReview.optString("id"))){
+            clearReview();pendingReview=approval;
+        }
         String err=result.optString("error","");
-        info.setText(!err.isEmpty()?err:busy?assistantName(project)+" 正在回复…":"");
+        info.setText(!err.isEmpty()?err:pendingReview!=null?"等待你的决定":busy?assistantName(project)+" 正在回复…":"");
         if(!loaded&&err.isEmpty())rememberThread();
         loaded=true;paintStatus();
         boolean bottom=rendered.isEmpty()||body.getHeight()-scroll.getHeight()-scroll.getScrollY()<dp(80);
@@ -920,10 +1025,10 @@ public final class Main extends Activity {
         }
         DraftBook.Pending attempt=drafts.begin(draftKey(),content);
         sending=true;paintStatus();draft.setEnabled(false);info.setText("正在发送…");
-        String id=tid,key=project;int g=generation;Link server=link;
+        String id=tid,key=project;int g=generation;Link server=link;boolean write=writable();
         net.execute(()->{
             try{
-                JSONObject data=new JSONObject().put("text",content).put("projectId",key).put("requestId",attempt.id);
+                JSONObject data=new JSONObject().put("text",content).put("projectId",key).put("requestId",attempt.id).put("writable",write);
                 if(!id.isEmpty())data.put("id",id);
                 String next=server.post("send",data).getString("id");
                 ui.post(()->{if(g==generation){

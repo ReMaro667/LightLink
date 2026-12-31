@@ -25,6 +25,7 @@ class Server:
     def __init__(self, stack, *, startup_options=()):
         self.q = queue.Queue()
         self.seq = 0
+        self.on_request = None
         env = {k:v for k,v in os.environ.items() if not k.startswith("CODEX_") or k=="CODEX_HOME"}
         binary = find_codex()
         self.p = subprocess.Popen([binary, "app-server", "--stdio", *startup_options],env=env,
@@ -53,7 +54,11 @@ class Server:
         if msg is None:
             raise RuntimeError("server exited")
         if "method" in msg and "id" in msg:
-            self.send(dict(id=msg["id"],error=dict(code=-32601,message="Probe declines requests")))
+            result = self.on_request(msg) if self.on_request else None
+            if result is not None:
+                self.send(dict(id=msg["id"],result=result))
+            else:
+                self.send(dict(id=msg["id"],error=dict(code=-32601,message="Unsupported request")))
         return msg
 
     def call(self, method, **params):

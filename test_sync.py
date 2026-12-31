@@ -4,6 +4,8 @@ import queue
 import json
 import tempfile
 import threading
+import time
+from approvals import Gate, codex_decision
 import unittest
 import uuid
 from pathlib import Path
@@ -44,6 +46,72 @@ class SyncTests(unittest.TestCase):
 
     def post(self, route, **data):
         return self.host.dispatch("/"+route,"Bearer "+self.token,data)
+
+    def test_phone_cannot_elevate_or_replay(self):
+        key=self.keys[0]
+        tid=str(uuid.uuid4())
+        data=dict(projectId=key,text="hello",writable=True,requestId=str(uuid.uuid4()))
+        project=self.projects.items[key]
+        project.start=Mock()
+        with self.assertRaises(Problem):
+            self.post("send",**data)
+        self.projects.set_writable(key,True)
+        with self.assertRaises(Problem):
+            self.post("send",projectId=key,text="old client")
+        project.start.assert_not_called()
+        project.read=Mock(return_value={"busy":True,"messages":[]})
+        gate=project.gate
+        gate.timeout=2
+        event=dict(id=9,method="item/commandExecution/requestApproval",
+                   params=dict(threadId=tid,turnId="turn",command="echo test",cwd=str(project.root)))
+        result=[]
+        t=threading.Thread(target=lambda:result.append(codex_decision(gate,project.root,tid,"turn",event,{})))
+        t.start()
+        for _ in range(100):
+            if gate.view(tid):
+                break
+            time.sleep(.01)
+        req=self.post("read",projectId=key,id=tid)["approval"]
+        self.assertEqual(req["detail"],"echo test")
+        self.assertNotIn("echo test",str(self.post("status")))
+        decision=dict(projectId=key,id=tid,approvalId=req["id"],decision="once")
+        for bad in (dict(id="other"),dict(projectId=self.keys[1]),dict(approvalId="wrong"),dict(decision="always")):
+            with self.assertRaises(Problem):
+                self.post("approval",**dict(decision,**bad))
+        self.assertTrue(self.post("approval",**decision)["ok"])
+        t.join(1)
+        self.assertEqual(result,[{"decision":"accept"}])
+        with self.assertRaises(Problem):
+            self.post("approval",**decision)
+
+    def test_revoke_timeout_and_unsupported_requests(self):
+        self.assertFalse(Gate(True,.01).ask("id","执行命令","echo check"))
+        for action in ("hide","renew"):
+            key=self.keys[0]
+            self.projects.set_writable(key,True)
+            gate=self.projects.items[key].gate
+            self.assertFalse(gate.ask("id","执行命令","x"*24001))
+            self.assertEqual(codex_decision(gate,self.root,"id","t",
+                dict(method="item/commandExecution/requestApproval",
+                     params=dict(threadId="id",turnId="other",command="echo test")),{}),{"decision":"decline"})
+            self.assertEqual(codex_decision(gate,self.root,"id","t",
+                dict(method="item/permissions/requestApproval"),{}),{"permissions":{},"scope":"turn"})
+            result=[]
+            worker=threading.Thread(target=lambda:result.append(gate.ask("id","执行命令","echo check")))
+            worker.start()
+            for _ in range(100):
+                if gate.view("id"):
+                    break
+                time.sleep(.01)
+            self.assertIsNotNone(gate.view("id"))
+            if action=="renew":
+                self.host.renew()
+            else:
+                self.projects.set_visible(key,False)
+                self.projects.set_visible(key,True)
+            worker.join(1)
+            self.assertEqual(result,[False])
+            self.assertFalse(self.projects.items[key].gate.writable)
 
     def test_opencode_isolation_and_visible_text(self):
         root = self.root/"0"

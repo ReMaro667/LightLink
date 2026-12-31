@@ -132,6 +132,27 @@ public class SidebarTest {
         }
         return null;
     }
+    @Test public void approvalShowsLiteralCommandAndExpiresOnChange()throws Exception{
+        a.computers=a.computers.remember("a","1");s.hide();settle();
+        a.projects.get("a").put("writable",true);
+        JSONObject request=new JSONObject().put("id","once").put("threadId","1")
+            .put("kind","执行命令").put("detail","echo **raw**");
+        JSONObject result=new JSONObject().put("messages",new JSONArray()).put("busy",true).put("approval",request);
+        a.showChat(result);settle();
+        assertTrue(a.review.isShown());assertEquals("项目读写 · 手机审批",a.accessNote.getText().toString());
+        a.review.performClick();settle();assertNotNull(a.sheet);
+        View content=a.sheet.getWindow().getDecorView();
+        assertNotNull(findText(content,"echo **raw**"));
+        assertNotNull(findText(content,"拒绝"));
+        assertTrue(findText(content,"仅允许这次").getFilterTouchesWhenObscured());
+        result.remove("approval");a.showChat(result);settle();
+        assertNull(a.sheet);assertNull(a.pendingReview);assertFalse(a.review.isShown());
+        a.decide(request,true);assertFalse(a.deciding);
+        a.projects.get("b").put("writable",true).put("approvalThread","other");
+        a.paintStatus();settle();a.review.performClick();settle();
+        assertEquals("b",a.project);assertEquals("other",a.tid);
+        assertEquals("原来的草稿",a.drafts.get(a.computers.active().draftKey("a","1")));
+    }
     @Test public void openCodeKeepsItsProjectAndAssistant()throws Exception{
         s.hide();settle();
         a.projects.put("oc",new JSONObject().put("engine","opencode").put("name","轻连 · OpenCode"));

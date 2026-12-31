@@ -226,6 +226,23 @@ class PortableCache(unittest.TestCase):
         reopened.remove(key,forget=True)
         self.assertEqual(len(self.launch().host.projects.describe(local=True)),1)
 
+    def test_write_enabled_only_for_same_pair_and_engine(self):
+        app=self.launch()
+        app.add(self.project)
+        app.add(self.project,engine="opencode")
+        registry=app.host.projects
+        selected=registry.describe()[1]["id"]
+        app.set_writable(selected,True)
+        self.assertFalse(any(p["writable"] for p in self.launch().host.projects.describe()))
+        paired=Projects()
+        paired.seed=registry.seed
+        restored=Dashboard(SimpleNamespace(projects=paired))
+        self.assertEqual([p["writable"] for p in paired.describe()],[False,True])
+        restored.set_visible(selected,False)
+        restored.set_visible(selected,True)
+        self.assertFalse(paired.describe()[1]["writable"])
+        self.assertEqual(json.loads(self.file.read_text("utf8"))["writeEnabled"],[])
+
     def test_portable_visibility(self):
         app=self.launch()
         app.add(self.project)

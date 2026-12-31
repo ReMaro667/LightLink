@@ -59,7 +59,17 @@ def run(tmp, stack, setup_path=None):
     assert host.projects.add(tmp)==project
     assert host.payload.rsplit("|",1)[0]==saved.rsplit("|",1)[0]
     item=host.projects.items[project]
-    item.start=Mock(return_value={"id":str(uuid.uuid4())})
+    host.projects.set_writable(project,True)
+    tid=str(uuid.uuid4())
+    answered=[]
+    def start(*_):
+        threading.Thread(target=lambda:answered.append(item.gate.ask(tid,"执行命令","echo relay")),daemon=True).start()
+        for _ in range(100):
+            if item.gate.view(tid):
+                return {"id":tid}
+            time.sleep(.01)
+        raise AssertionError("no approval")
+    item.start=Mock(side_effect=start)
     item.read=Mock(return_value={"messages":[{"role":"codex","text":"ok"}]})
     stack.callback(host.projects.close)
     threading.Thread(target=host.serve_forever,daemon=True).start()
@@ -88,6 +98,8 @@ def run(tmp, stack, setup_path=None):
     assert heartbeats==[(False,False,True),(True,False,True),(True,False,True),(True,True,True),(False,False,True)],heartbeats
     print("PASS directRelay flag on LAN, fallback, remote heartbeat, background and recovery")
     item.start.assert_called_once_with(None,"mobile relay test")
+    assert answered==[True],answered
+    print("PASS one-shot approval over relay")
     old=host.relay
     host.configure(None)
     try:

@@ -26,6 +26,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from reportlab.graphics.barcode.qr import QrCodeWidget
 from sync_probe import Server
 from link_error import Problem
+from approvals import Gate, codex_decision
 
 log = logging.getLogger("lightlink")
 
@@ -129,11 +130,13 @@ class Bridge:
         self.lock = threading.Lock()
         self.busy = None
         self.preview = None
+        self.gate = Gate()
         self.errors = {}
         self.owns_reader = reader is None
         self.reader = reader or Reader()
 
     def close(self):
+        self.gate.cancel()
         if self.owns_reader:
             self.reader.close()
 
@@ -174,6 +177,7 @@ class Bridge:
     def start(self, tid, prompt):
         if not isinstance(prompt, str) or not 0 < len(prompt.strip()) <= 8000:
             raise Problem(400, "请输入 1 到 8000 字")
+        gate = self.gate
         history = public_history(self.history(tid)) if tid is not None else []
         with self.lock:
             if self.busy:
@@ -182,22 +186,43 @@ class Bridge:
             try:
                 writer = Server(stack, startup_options=("-c", "thread_unload_delay_secs=0"))
                 opts = dict(cwd=str(self.root), sandbox="read-only", approvalPolicy="never")
+                if gate.writable:
+                    settings = writer.call("config/read", cwd=str(self.root))["config"]
+                    config = {"sandbox_workspace_write.network_access":False,
+                              "sandbox_workspace_write.writable_roots":[],
+                              "sandbox_workspace_write.exclude_tmpdir_env_var":True,
+                              "sandbox_workspace_write.exclude_slash_tmp":True}
+                    if os.name=="nt" and not (settings.get("windows") or {}).get("sandbox"):
+                        config["windows.sandbox"] = "unelevated"
+                    opts.update(sandbox="workspace-write", approvalPolicy="untrusted", approvalsReviewer="user",
+                                config=config)
                 if tid:
                     try:
-                        writer.call("thread/resume", threadId=tid, **opts)
+                        session = writer.call("thread/resume", threadId=tid, **opts)
                     except RuntimeError as exc:
                         if "active writer" in str(exc):
                             raise Problem(409, "会话仍被桌面或其他客户端占用。请先释放会话，再重试。")
                         raise
                 else:
-                    tid = writer.call("thread/start", **opts)["thread"]["id"]
+                    session = writer.call("thread/start", **opts)
+                    tid = session["thread"]["id"]
+                if gate.writable:
+                    sandbox = session.get("sandbox") or {}
+                    if (session.get("approvalPolicy")!="untrusted" or session.get("approvalsReviewer")!="user"
+                            or sandbox.get("type")!="workspaceWrite" or sandbox.get("networkAccess")
+                            or sandbox.get("writableRoots") or not sandbox.get("excludeTmpdirEnvVar")
+                            or not sandbox.get("excludeSlashTmp") or not session.get("cwd")
+                            or Path(session["cwd"]).resolve()!=self.root or gate.cancelled):
+                        raise Problem(409,"Codex 未启用项目沙箱和手动审批，本次未发送")
                 turn = writer.call("turn/start", threadId=tid,
                                    input=[dict(type="text", text=prompt)])["turn"]
                 self.errors.pop(tid, None)
                 self.busy = tid
                 self.preview = TurnPreview(tid, turn["id"], history, prompt)
+                changes = {}
+                writer.on_request = lambda event: codex_decision(gate,self.root,tid,turn["id"],event,changes)
                 log.info("已发送消息，等待 Codex 回复")
-                threading.Thread(target=self.finish, args=(stack, writer, tid, turn["id"]),
+                threading.Thread(target=self.finish, args=(stack, writer, tid, turn["id"], changes),
                                  daemon=True).start()
                 return {"id": tid}
             except Exception:
@@ -206,7 +231,7 @@ class Bridge:
                 stack.close()
                 raise
 
-    def finish(self, stack, writer, tid, turn_id):
+    def finish(self, stack, writer, tid, turn_id, changes):
         error = ""
         try:
             deadline = time.monotonic()+1800
@@ -214,6 +239,12 @@ class Bridge:
                 event = writer.recv(deadline)
                 params = event.get("params") or {}
                 turn = params.get("turn") or {}
+                if params.get("threadId")==tid and params.get("turnId")==turn_id:
+                    item = params.get("item") or {}
+                    if event.get("method")=="item/started" and item.get("type")=="fileChange":
+                        changes[item["id"]] = item.get("changes",[])
+                    if event.get("method")=="item/fileChange/patchUpdated":
+                        changes[params["itemId"]] = params.get("changes",[])
                 if (event.get("method") == "turn/completed" and turn.get("id") == turn_id
                         and params.get("threadId",tid) == tid):
                     if turn.get("status") != "completed":
@@ -305,7 +336,7 @@ class Projects:
         self.reader = Reader()
         self.opencode = None
 
-    def add(self, path, bridge=None, *, visible=True, engine="codex"):
+    def add(self, path, bridge=None, *, visible=True, engine="codex", writable=False):
         if engine not in ("codex", "opencode"):
             raise Problem(400, "不支持的编程工具")
         root = Path(path).resolve(strict=True)
@@ -325,6 +356,7 @@ class Projects:
                 bridge = OpenCode(root, self.opencode)
             key = hmac.digest(self.seed, identity, "sha256").hex()[:20]
             self.items[key] = bridge or Bridge(root, self.reader)
+            self.items[key].gate = Gate(writable)
             self.names[key] = label
             self.active[key] = 0
             if not visible:
@@ -334,8 +366,27 @@ class Projects:
     def describe(self, *, local=False):
         with self.lock:
             return [{"id": k, "name": self.names[k], "engine": getattr(b, "engine", "codex"),
+                     "writable":b.gate.writable, "approvalThread":b.gate.view(),
                      **({"path":str(b.root), "visible":k not in self.hidden} if local else {}),
                      "busy": bool(b.busy)} for k, b in self.items.items() if local or k not in self.hidden]
+
+    def set_writable(self, key, enabled):
+        with self.lock:
+            project = self.items.get(key)
+            if not project:
+                raise Problem(404, "项目已移除")
+            if enabled and key in self.hidden:
+                raise Problem(409,"请先在手机端显示此项目")
+            if project.busy or self.active[key]:
+                raise Problem(409, "请等待项目当前请求结束后再切换权限")
+            project.gate.cancel()
+            project.gate = Gate(enabled)
+
+    def revoke(self):
+        with self.lock:
+            for project in self.items.values():
+                project.gate.cancel()
+                project.gate = Gate()
 
     def set_visible(self, key, visible):
         with self.lock:
@@ -345,6 +396,8 @@ class Projects:
                 self.hidden.discard(key)
             else:
                 self.hidden.add(key)
+                self.items[key].gate.cancel()
+                self.items[key].gate = Gate()
 
     def remove(self, key):
         with self.lock:
@@ -540,6 +593,7 @@ class SecureHost(ThreadingHTTPServer):
             if self.store and self.record:
                 self.store.clear()
             self.stop_relay()
+            self.projects.revoke()
             self._reset()
 
     def configure(self, config):
@@ -564,6 +618,7 @@ class SecureHost(ThreadingHTTPServer):
             old.stop()
 
     def server_close(self):
+        self.projects.revoke()
         self.stop_relay()
         super().server_close()
 
@@ -634,6 +689,14 @@ class SecureHost(ThreadingHTTPServer):
                         self.old_phone_warned = True
             key = data.get("projectId", self.default)
             receipts = self.receipts
+            if route == "/approval":
+                with self.projects.lock:
+                    project = self.projects.items.get(key) if isinstance(key,str) else None
+                    if not project or key in self.projects.hidden or not project.gate.writable:
+                        raise Problem(403, "此项目未开启读写")
+                    if not project.root.is_dir() or project.root.resolve()!=project.root:
+                        raise Problem(409, "项目位置已更改")
+                    return project.gate.decide(data.get("id"),data.get("approvalId"),data.get("decision"))
         if route == "/status":
             projects = self.projects.describe()
             result = {"device": self.device, "projects": projects, "syncVersion": 1}
@@ -659,7 +722,16 @@ class SecureHost(ThreadingHTTPServer):
             if route == "/read":
                 result = project.read(data.get("id"))
                 self.validate_read(receipts,key)
+                pending = project.gate.view(data.get("id"))
+                if pending:
+                    result = dict(result, approval=pending)
                 return chat_snapshot(result, data)
+            if data.get("writable", False) is not project.gate.writable:
+                raise Problem(409, "项目权限已变化，请刷新或更新手机端后再发送")
+            if project.gate.writable:
+                if not data.get("requestId"):
+                    raise Problem(400, "读写模式需要消息编号")
+                self.validate_read(receipts, key)
             if "requestId" in data:
                 return receipts.send(key, project, data)
             return project.start(data.get("id"), data.get("text"))

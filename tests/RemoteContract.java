@@ -62,12 +62,19 @@ public class RemoteContract {
         // Exercise fresh status objects during the 30 s remote-only interval.
         link.post("status",new JSONObject());
         link.post("status",new JSONObject().put("background",true));
-        JSONObject data=new JSONObject().put("projectId",key).put("text","mobile relay test")
+        JSONObject data=new JSONObject().put("projectId",key).put("text","mobile relay test").put("writable",true)
                 .put("requestId",UUID.randomUUID().toString());
         String tid=link.post("send",data).getString("id");
         check(tid.equals(link.post("send",data).getString("id")),"receipt replay");
-        check(link.post("read",new JSONObject().put("projectId",key).put("id",tid))
-                .getJSONArray("messages").getJSONObject(0).getString("text").equals("ok"),"read");
+        JSONObject chat=link.post("read",new JSONObject().put("projectId",key).put("id",tid));
+        check(chat.getJSONArray("messages").getJSONObject(0).getString("text").equals("ok"),"read");
+        JSONObject approval=chat.getJSONObject("approval");
+        check(approval.getString("detail").equals("echo relay"),"approval text");
+        JSONObject decision=new JSONObject().put("projectId",key).put("id",tid)
+            .put("approvalId",approval.getString("id")).put("decision","once");
+        check(link.post("approval",decision).getBoolean("ok"),"approve once");
+        try{link.post("approval",decision);throw new AssertionError("approval replay");}
+        catch(Link.Rejected error){check(error.status==409,"stale approval");}
         link.endpoint=old;
         Field probe=Link.class.getDeclaredField("probeAt");
         probe.setAccessible(true);

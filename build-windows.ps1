@@ -1,5 +1,5 @@
 # Build in an isolated environment. The resulting EXE needs no external Python.
-param([string]$Python = "python")
+param([string]$Python = "python", [ValidatePattern("^LightLink(-[0-9.]+)?$")][string]$Name = "LightLink")
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 $venv = "$PWD\.tools\winenv"
@@ -43,6 +43,6 @@ $rejected = & $builder -c 'import ssl, pathlib; print(pathlib.Path(ssl.__file__)
 if (Test-Path -LiteralPath $rejected) {
     $extra += @('--add-data', "${rejected};.")
 }
-& $builder -m PyInstaller --noconfirm --onefile --windowed --noupx --python-option utf8 --name LightLink --collect-submodules reportlab.graphics.barcode @extra --icon "$work\LightLink.ico" --specpath $work --workpath "$work\build" --distpath "$PWD\dist" --log-level WARN "$PWD\windows_host.py"
+& $builder -m PyInstaller --noconfirm --onefile --windowed --noupx --python-option utf8 --name $Name --collect-submodules reportlab.graphics.barcode @extra --icon "$work\LightLink.ico" --specpath $work --workpath "$work\build" --distpath "$PWD\dist" --log-level WARN "$PWD\windows_host.py"
 if ($LASTEXITCODE) { throw "PyInstaller failed" }
-Get-Item dist\LightLink.exe | Select-Object FullName,Length
+Get-Item "dist\$Name.exe" | Select-Object FullName,Length

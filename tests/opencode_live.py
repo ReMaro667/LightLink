@@ -10,6 +10,7 @@ from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from approvals import Gate
 from opencode_bridge import LocalServer, OpenCode, find_opencode
 
 
@@ -27,7 +28,15 @@ class Model(BaseHTTPRequestHandler):
         if data.get("stream"):
             self.send_header("Content-Type","text/event-stream")
             self.end_headers()
-            for delta, finish in [({"role":"assistant","content":reply},None), ({},"stop")]:
+            steps = [({"role":"assistant","content":reply},None), ({},"stop")]
+            if "fixture-permission" in text and not any(m["role"]=="tool" for m in data["messages"]):
+                command="probe-command" in text
+                args = ({"command":"echo lightlink-check", "description":"Print test marker"} if command else
+                        {"filePath":str(self.server.project/"sample.txt"),"content":"approved"})
+                tool=dict(index=0,id="call_fixture",type="function",
+                          function=dict(name="bash" if command else "write",arguments=json.dumps(args)))
+                steps=[({"role":"assistant","tool_calls":[tool]},None), ({},"tool_calls")]
+            for delta, finish in steps:
                 event = dict(chunk, object="chat.completion.chunk",choices=[
                     dict(index=0,delta=delta,finish_reason=finish)])
                 self.wfile.write(("data: "+json.dumps(event)+"\n\n").encode())
@@ -44,6 +53,7 @@ def check(base, model):
     print("Using",binary,flush=True)
     root = base/"项目 A"
     root.mkdir()
+    model.project=root
     home = base/"home"
     home.mkdir()
     for name in ("HOME","USERPROFILE","OPENCODE_TEST_HOME"):
@@ -74,7 +84,8 @@ def check(base, model):
             result=adapter.read(tid)
             if not result["busy"]:
                 assert not result["error"], result["error"]
-                assert result["messages"][-1]["text"]==expected, result["messages"][-1]["text"][:70]
+                if expected is not None:
+                    assert result["messages"][-1]["text"]==expected, result["messages"][-1]["text"][:70]
                 return
             time.sleep(.15)
         raise TimeoutError("reply")
@@ -103,6 +114,22 @@ def check(base, model):
         assert [row["text"] for row in rows]==["test-third","OK-third","test-fourth","OK-fourth"]
         assert rows[0]["turnId"]==rows[1]["turnId"]!=rows[2]["turnId"]==rows[3]["turnId"]
         print("PASS LightLink -> CLI -> LightLink new session",flush=True)
+
+        adapter.gate=Gate(True, timeout=20)
+        for action,choice in (("probe-command","reject"),("file","reject"),("file","once")):
+            tid=adapter.start(None,"fixture-permission "+action)["id"]
+            end=time.monotonic()+15
+            while adapter.busy and not adapter.gate.view(tid) and time.monotonic()<end:
+                time.sleep(.1)
+            pending=adapter.gate.view(tid)
+            assert pending, (action,adapter.errors,adapter.api("/permission"))
+            assert ("lightlink-check" if action=="probe-command" else "sample.txt") in pending["detail"]
+            assert not (root/"sample.txt").exists()
+            adapter.gate.decide(tid,pending["id"],choice)
+            wait_for(tid,"OK-fixture" if choice=="once" else None)
+            assert (root/"sample.txt").exists()==(choice=="once")
+            print("PASS OpenCode permission",action,choice,flush=True)
+        assert (root/"sample.txt").read_text().strip()=="approved"
 
 
     if "--wire" in sys.argv:

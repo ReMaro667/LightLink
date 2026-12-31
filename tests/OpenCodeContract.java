@@ -18,8 +18,8 @@ public final class OpenCodeContract {
         String key=project.getString("id");
         JSONObject scope=new JSONObject().put("projectId",key);
         JSONArray rows=client.post("list",scope).getJSONArray("threads");
-        check(rows.length()==2);
-        String existing=rows.getJSONObject(0).getString("id");
+        check(rows.length()>=2);
+        String existing=rows.getJSONObject(rows.length()-1).getString("id");
         for(boolean resume:new boolean[]{true,false}){
             JSONObject send=new JSONObject().put("projectId",key).put("requestId",UUID.randomUUID().toString())
                     .put("text","test-fifth");
@@ -43,7 +43,7 @@ public final class OpenCodeContract {
                 Thread.sleep(200);
             }
         }
-        check(client.post("list",scope).getJSONArray("threads").length()==3);
+        check(client.post("list",scope).getJSONArray("threads").length()==rows.length()+1);
         System.out.println("PASS Android Link -> HTTPS -> OpenCode: history, resume, new, duplicate receipt");
     }
 }

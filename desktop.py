@@ -157,7 +157,7 @@ class Window:
             tab.config(anchor="w",font=self.font(15,True),pady=u(11),compound="left",text="  "+title)
             tab.pack(fill="x",padx=u(14),pady=u(4))
             self.tabs.append(tab)
-        self.text(sidebar,"代码只读    ·    v0.10",12,MUTED).pack(side="bottom",anchor="w",padx=u(23),pady=u(21))
+        self.text(sidebar,"按项目授权    ·    v0.11",12,MUTED).pack(side="bottom",anchor="w",padx=u(23),pady=u(21))
         self.body=tk.Frame(root,bg=WHITE)
         self.body.pack(fill="both",expand=True)
         footer = tk.Frame(self.body,bg=WHITE)
@@ -534,6 +534,9 @@ class Window:
                 shown=item["visible"]
                 def menu():
                     popup=tk.Menu(line,tearoff=False,font=self.font(14))
+                    popup.add_command(label="设为只读" if item["writable"] else "开启读写与手机审批…",
+                                      command=lambda:self.change_access(item), state="normal" if shown else "disabled")
+                    popup.add_separator()
                     popup.add_command(label="移除项目…",command=lambda:self.remove(key,name))
                     try:
                         popup.tk_popup(more.winfo_rootx(),more.winfo_rooty()+more.winfo_height())
@@ -568,7 +571,13 @@ class Window:
             glyph.pack(side="left",padx=(0,u(12)))
             meta=tk.Frame(line,bg=WHITE)
             meta.pack(fill="x",expand=True,side="left")
-            self.text(meta,name+("  ·  回复中" if active else ""),15,INK,True).pack(anchor="w",fill="x")
+            if item:
+                name += "  ·  读写" if item["writable"] else "  ·  只读"
+                if item.get("approvalThread"):
+                    name += "  ·  等待手机审批"
+                elif active:
+                    name += "  ·  回复中"
+            self.text(meta,name,15,INK,True).pack(anchor="w",fill="x")
             detail=self.text(meta,path,12,MUTED)
             detail.pack(anchor="w",fill="x")
             detail.bind("<Configure>",lambda e:detail.config(wraplength=max(100,e.width-5)))
@@ -627,6 +636,20 @@ class Window:
             self.canvas.yview_moveto(0)
         except (OSError,Problem) as exc:
             self.alert(exc.text if isinstance(exc,Problem) else "无法访问项目文件夹，请重新选择。")
+
+    def change_access(self, item):
+        enabled=not item["writable"]
+        if enabled:
+            scope=("OpenCode 写入文件和执行命令前会请求手机确认。" if item["engine"]=="opencode" else
+                   "Codex 可以在项目内直接改文件，未受信任的命令由手机审批。")
+            if not messagebox.askyesno("开启项目读写",item["name"]+"\n"+item["path"]+"\n\n"+scope+
+                    "\n批准的命令可能影响项目外的文件。请只为可信项目开启。\n\n确认开启？",parent=self.root,default="no"):
+                return
+        try:
+            self.panel.set_writable(item["id"],enabled)
+            self.update_panel()
+        except Problem as exc:
+            self.alert(exc.text)
 
     def remove(self,key,name="此项目"):
         if not messagebox.askyesno("移除项目",f"从轻连移除「{name}」？\n电脑文件和工具中的历史会话将保留。",parent=self.root):
