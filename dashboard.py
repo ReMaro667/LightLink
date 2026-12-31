@@ -29,6 +29,7 @@ class Dashboard:
         self.history = history or project_file()
         self.recent = []
         self.unavailable = {}
+        self.missing_open = {}
         self.warning = ""
         saved = {}
         source = self.history
@@ -65,6 +66,16 @@ class Dashboard:
                 except (OSError, ValueError, RuntimeError, Problem):
                     self.unavailable[path] = path not in hidden
                     log.warning("项目目录暂不可用，已跳过 · %s",path)
+            entries = saved.get("opencode", [])
+            for entry in entries if isinstance(entries, list) else []:
+                if not isinstance(entry, dict) or not paths([entry.get("path")]):
+                    continue
+                path, visible = entry["path"], entry.get("visible") is True
+                try:
+                    self.host.projects.add(path, engine="opencode", visible=visible)
+                except (OSError, ValueError, RuntimeError, Problem):
+                    self.missing_open[path] = visible
+                    log.warning("OpenCode 目录暂不可用，已跳过 · %s", path)
         count = len(self.host.projects.describe())
         if count:
             log.info("已载入 %d 个共享项目",count)
@@ -73,12 +84,16 @@ class Dashboard:
 
     def save(self):
         projects = self.host.projects.describe(local=True)
+        # Keep the legacy keys Codex-only, including when both tools share a folder.
+        opened = [{"path":p["path"], "visible":p["visible"]} for p in projects if p["engine"]=="opencode"]
+        opened.extend({"path":p,"visible":v} for p,v in self.missing_open.items())
+        projects = [p for p in projects if p["engine"]=="codex"]
         # A temporarily disconnected drive must not be forgotten when another row changes.
         projects.extend({"path":p,"visible":visible} for p,visible in self.unavailable.items())
         content = json.dumps({"shared": [p["path"] for p in projects if p["visible"]],
                               "hidden": [p["path"] for p in projects if not p["visible"]],
                               "order": [p["path"] for p in projects],
-                              "recent": self.recent}, ensure_ascii=False, indent=2)
+                              "recent": self.recent, "opencode": opened}, ensure_ascii=False, indent=2)
         tmp = None
         try:
             self.history.parent.mkdir(parents=True, exist_ok=True)
@@ -100,32 +115,39 @@ class Dashboard:
     def state(self):
         result = self.host.dashboard_state()
         shared = {p["path"] for p in result["projects"]}
-        result["unavailable"] = list(self.unavailable)
+        result["unavailable"] = [(p,"codex") for p in self.unavailable] + [(p,"opencode") for p in self.missing_open]
         result["recent"] = [p for p in self.recent if p not in shared and p not in self.unavailable]
         return result
 
-    def add(self, path):
+    def add(self, path, *, engine="codex"):
         value = str(Path(path).resolve(strict=True))
-        key = self.host.projects.add(value)
+        key = self.host.projects.add(value, engine=engine)
         self.host.projects.set_visible(key, True)
-        self.unavailable.pop(value,None)
-        self.recent = [value] + [p for p in self.recent if p != value][:11]
+        if engine=="opencode":
+            self.missing_open.pop(value,None)
+        else:
+            self.unavailable.pop(value,None)
+            self.recent = [value] + [p for p in self.recent if p != value][:11]
         self.save()
         log.info("已共享项目 · %s", Path(value).name)
 
-    def retry(self,path):
-        if path not in self.unavailable:
+    def retry(self,path,engine="codex"):
+        missing = self.missing_open if engine=="opencode" else self.unavailable
+        if path not in missing:
             return
         if Path(path).resolve(strict=True) != Path(path):
             raise Problem(409,"文件夹位置已变化，请移除记录后重新选择。")
-        self.host.projects.add(path,visible=self.unavailable[path])
-        del self.unavailable[path]
+        self.host.projects.add(path,visible=missing[path],engine=engine)
+        del missing[path]
         self.save()
         log.info("已恢复项目 · %s",Path(path).name)
 
-    def forget_unavailable(self,path):
-        self.unavailable.pop(path,None)
-        self.recent = [p for p in self.recent if p != path]
+    def forget_unavailable(self,path,engine="codex"):
+        if engine=="opencode":
+            self.missing_open.pop(path,None)
+        else:
+            self.unavailable.pop(path,None)
+            self.recent = [p for p in self.recent if p != path]
         self.save()
         log.info("已移除不可用项目的记录")
 
@@ -135,7 +157,7 @@ class Dashboard:
         log.info("项目已%s", "在手机端显示" if visible else "从手机端隐藏")
 
     def remove(self, key, *, forget=False):
-        path = next((p["path"] for p in self.host.projects.describe(local=True) if p["id"] == key), None)
+        path = next((p["path"] for p in self.host.projects.describe(local=True) if p["id"] == key and p["engine"]=="codex"), None)
         self.host.projects.remove(key)
         if forget:
             self.recent = [p for p in self.recent if p != path]

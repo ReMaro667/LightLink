@@ -348,7 +348,7 @@ final class Sidebar extends FrameLayout {
             if(saved!=null){
                 meta.addView(a.label("草稿  ",13,a.WARN,false));text=saved;
             }else if(item.optBoolean("busy"))text="正在回复…";
-            else if(text.isEmpty()||name.equals(text))text="Codex 对话";
+            else if(text.isEmpty()||name.equals(text))text=a.assistantName(key)+" 对话";
             meta.addView(a.single(text,13,a.GRAY,false),a.flex());
             card.addView(meta);card.setOnClickListener(v->select(key,id,name));results.addView(card);
         }

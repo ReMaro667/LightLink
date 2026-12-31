@@ -132,6 +132,26 @@ public class SidebarTest {
         }
         return null;
     }
+    @Test public void openCodeKeepsItsProjectAndAssistant()throws Exception{
+        s.hide();settle();
+        a.projects.put("oc",new JSONObject().put("engine","opencode").put("name","轻连 · OpenCode"));
+        a.computers=a.computers.remember("oc","ses_abc");
+        a.openChat("oc","ses_abc","任务");settle();
+        assertEquals("给 OpenCode 发消息",a.draft.getHint().toString());
+        assertEquals("",a.draft.getText().toString());
+        JSONArray rows=new JSONArray()
+            .put(new JSONObject().put("role","me").put("text","问题").put("turnId","msg_1"))
+            .put(new JSONObject().put("role","opencode").put("text","进度").put("turnId","msg_1"))
+            .put(new JSONObject().put("role","opencode").put("text","**完成**").put("turnId","msg_1"));
+        a.showChat(new JSONObject().put("messages",rows).put("busy",true));settle();
+        assertEquals(2,a.body.getChildCount());
+        assertEquals("OpenCode",findText(a.body,"OpenCode").getText().toString());
+        assertNull(findText(a.body,"Codex"));
+        assertEquals("完成",findText(a.body,"完成").getText().toString());
+        assertEquals("OpenCode 正在回复…",a.info.getText().toString());
+        assertFalse(a.send.isEnabled());
+    }
+
     @Test public void summaryTogglesNativeText()throws Exception{
         a.computers=a.computers.remember("a","1");s.hide();settle();
         String raw="开头\n<details><summary>验证记录</summary>**测试通过**</details>\n结尾";

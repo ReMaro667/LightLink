@@ -225,6 +225,15 @@ def check():
                 root.update()
                 assert not app.expanded
                 check_tray(app, cache, auth)
+                with patch("opencode_bridge.find_opencode"), patch("desktop.filedialog.askdirectory",return_value=str(fixtures[0])):
+                    app.tool_menu.invoke(1)
+                    root.update()
+                shared=host.dispatch("/status",auth,{})["projects"]
+                assert len(shared)==4 and shared[-1]["engine"]=="opencode"
+                assert shared[-1]["id"]!=shared[0]["id"] and "OpenCode" in shared[-1]["name"]
+                app.remove(shared[-1]["id"])
+                assert host.dispatch("/status",auth,{})["projects"]==shared[:-1]
+                print("PASS native: add and remove OpenCode alongside Codex")
                 app.remote_button.invoke()
                 root.update()
                 assert panel.url.get()==preset["origin"] and panel.secret.get()!=preset["secret"]

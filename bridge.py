@@ -25,13 +25,9 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from reportlab.graphics.barcode.qr import QrCodeWidget
 from sync_probe import Server
+from link_error import Problem
 
 log = logging.getLogger("lightlink")
-
-
-class Problem(Exception):
-    def __init__(self, status, text):
-        self.status, self.text = status, text
 
 
 class Reader:
@@ -307,17 +303,27 @@ class Projects:
         self.active = {}
         self.hidden = set()
         self.reader = Reader()
+        self.opencode = None
 
-    def add(self, path, bridge=None, *, visible=True):
+    def add(self, path, bridge=None, *, visible=True, engine="codex"):
+        if engine not in ("codex", "opencode"):
+            raise Problem(400, "不支持的编程工具")
         root = Path(path).resolve(strict=True)
         if not root.is_dir():
             raise Problem(400, "项目文件夹不存在")
-        label = codex_name(root)
+        label = codex_name(root) if engine == "codex" else (root.name or root.drive) + " · OpenCode"
         with self.lock:
             for key, existing in self.items.items():
-                if existing.root == root:
+                if existing.root == root and getattr(existing, "engine", "codex") == engine:
                     return key
-            key = hmac.digest(self.seed, os.fsencode(os.path.normcase(root)), "sha256").hex()[:20]
+            identity = os.fsencode(os.path.normcase(root))
+            if engine == "opencode":
+                from opencode_bridge import OpenCode, LocalServer
+                identity = b"opencode\0" + identity
+                if self.opencode is None:
+                    self.opencode = LocalServer()
+                bridge = OpenCode(root, self.opencode)
+            key = hmac.digest(self.seed, identity, "sha256").hex()[:20]
             self.items[key] = bridge or Bridge(root, self.reader)
             self.names[key] = label
             self.active[key] = 0
@@ -327,7 +333,7 @@ class Projects:
 
     def describe(self, *, local=False):
         with self.lock:
-            return [{"id": k, "name": self.names[k],
+            return [{"id": k, "name": self.names[k], "engine": getattr(b, "engine", "codex"),
                      **({"path":str(b.root), "visible":k not in self.hidden} if local else {}),
                      "busy": bool(b.busy)} for k, b in self.items.items() if local or k not in self.hidden]
 
@@ -369,6 +375,8 @@ class Projects:
 
     def close(self):
         self.reader.close()
+        if self.opencode:
+            self.opencode.close()
         for bridge in self.items.values():
             bridge.close()
 

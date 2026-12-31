@@ -150,14 +150,14 @@ class Window:
             tk.Label(bar,image=self.logo,bg=BG).pack(side="left",padx=(0,u(9)))
         self.text(bar,"轻连",20,bold=True).pack(side="left")
         self.text(sidebar,socket.gethostname(),14,INK,True).pack(fill="x",padx=u(23))
-        self.text(sidebar,"本机  ·  Codex",12,MUTED).pack(fill="x",padx=u(23),pady=(u(4),u(24)))
+        self.text(sidebar,"Codex  ·  OpenCode",12,MUTED).pack(fill="x",padx=u(23),pady=(u(4),u(24)))
         self.tabs = []
         for i, title in enumerate(("共享项目", "运行日志", "远程连接")):
             tab = self.button(sidebar,title,lambda idx=i:self.page(idx))
             tab.config(anchor="w",font=self.font(15,True),pady=u(11),compound="left",text="  "+title)
             tab.pack(fill="x",padx=u(14),pady=u(4))
             self.tabs.append(tab)
-        self.text(sidebar,"代码只读    ·    v0.9",12,MUTED).pack(side="bottom",anchor="w",padx=u(23),pady=u(21))
+        self.text(sidebar,"代码只读    ·    v0.10",12,MUTED).pack(side="bottom",anchor="w",padx=u(23),pady=u(21))
         self.body=tk.Frame(root,bg=WHITE)
         self.body.pack(fill="both",expand=True)
         footer = tk.Frame(self.body,bg=WHITE)
@@ -175,7 +175,7 @@ class Window:
         self.page(0)
         root.bind("<MouseWheel>",self.wheel)
         root.bind("<Control-l>",lambda e:self.page(1))
-        root.bind("<Control-o>",lambda e:self.add() if self.panel else None)
+        root.bind("<Control-o>",lambda e:self.add_menu() if self.panel else None)
         root.bind("<Control-f>",lambda e:self.show_search())
         if sys.platform == "win32":
             from windows_tray import Tray
@@ -272,10 +272,13 @@ class Window:
         head.pack(fill="x",padx=u(6),pady=u(14))
         self.count = self.text(head,"共享项目",18,bold=True)
         self.count.pack(side="left")
-        self.add_button = self.button(head," 添加项目",self.add,True)
+        self.add_button = self.button(head," 添加项目",self.add_menu,True)
         self.add_button.config(image=self.icon("plus",WHITE),compound="left")
         self.add_button.pack(side="right")
         self.add_button.config(state="disabled")
+        self.tool_menu=tk.Menu(self.root,tearoff=False,font=self.font(14))
+        self.tool_menu.add_command(label="Codex 项目…",command=self.add)
+        self.tool_menu.add_command(label="OpenCode 项目…",command=lambda:self.add(engine="opencode"))
         self.search_button=self.button(head," 搜索",self.show_search)
         self.search_button.config(image=self.icon("search",MUTED),compound="left",bg=WHITE,fg=MUTED)
         self.search_button.pack(side="right",padx=(0,u(8)))
@@ -411,10 +414,13 @@ class Window:
         self.badge.config(text="正在启动",fg=MUTED)
         self.desc.config(text="正在查找局域网接口…")
         self.phone.config(image=self.icon("phone",MUTED))
-        log.info("轻连启动，正在检查 Codex 和局域网")
+        log.info("轻连启动，正在检查本机工具和局域网")
         def worker():
             try:
-                find_codex()
+                try:
+                    find_codex()
+                except RuntimeError:
+                    log.info("未找到 Codex，仍可使用 OpenCode 项目")
                 ip=self.ip or lan_ip()
                 if not ip or not any(ip in network for network in PRIVATE):
                     raise ValueError("没有找到局域网地址，请连接家庭或办公网络后重试")
@@ -510,17 +516,17 @@ class Window:
         term=self.query.get().strip().casefold()
         total=len(projects)
         if term:
-            projects=[p for p in projects if term in p["name"].casefold() or term in p["path"].casefold()]
+            projects=[p for p in projects if term in p["name"].casefold() or term in p["path"].casefold() or term in p["engine"]]
             recent=[p for p in recent if term in p.casefold()]
-            unavailable=[p for p in unavailable if term in p.casefold()]
+            unavailable=[(p,e) for p,e in unavailable if term in p.casefold() or term in e]
         count=f"{len(projects)} / {total}" if term else str(total)
         self.count.config(text="共享项目   "+count)
         if term and not (projects or recent or unavailable):
             self.text(self.entries,"没有符合条件的项目",15,MUTED).pack(pady=u(40))
         elif not term and not projects and not unavailable:
             self.text(self.entries,"还没有共享项目",16,INK,True).pack(pady=(u(40),u(6)))
-            self.text(self.entries,"添加 Codex 项目文件夹后，手机会自动同步列表。",13,MUTED).pack(pady=(0,u(35)))
-        def draw(name,path,action,title,active=False,item=None,missing=False):
+            self.text(self.entries,"选择 Codex 或 OpenCode 并添加文件夹后，手机会自动同步列表。",13,MUTED).pack(pady=(0,u(35)))
+        def draw(name,path,action,title,active=False,item=None,missing=False,engine="codex"):
             line=tk.Frame(self.entries,bg=WHITE)
             line.pack(fill="x",padx=u(7),pady=u(17))
             if item:
@@ -556,7 +562,7 @@ class Window:
                 switch.bind("<FocusOut>",lambda e:switch.config(bg=WHITE))
             else:
                 if missing:
-                    self.button(line,"移除",lambda:self.forget_unavailable(path)).pack(side="right",padx=(u(8),0))
+                    self.button(line,"移除",lambda:self.forget_unavailable(path,engine)).pack(side="right",padx=(u(8),0))
                 self.button(line,title,action).pack(side="right",padx=(u(12),0))
             glyph=tk.Label(line,image=self.icon("folder"),bg=WHITE,bd=0,padx=0,pady=0)
             glyph.pack(side="left",padx=(0,u(12)))
@@ -568,34 +574,52 @@ class Window:
             detail.bind("<Configure>",lambda e:detail.config(wraplength=max(100,e.width-5)))
             tk.Frame(self.entries,bg=LINE,height=1).pack(fill="x",padx=u(18))
         for p in projects:
-            draw(p["name"],p["path"],None,None,p["busy"],p)
+            name=p["name"] if p["engine"]=="opencode" else p["name"]+"  ·  Codex"
+            draw(name,p["path"],None,None,p["busy"],p)
         if unavailable:
             self.text(self.entries,"目录暂不可用",15,"#a05b1c",True).pack(anchor="w",padx=u(8),pady=(u(18),u(4)))
-            for path in unavailable:
-                draw(Path(path).name or path,path,lambda p=path:self.retry(p),"重试",missing=True)
+            for path,engine in unavailable:
+                name=(Path(path).name or path)+(" · OpenCode" if engine=="opencode" else " · Codex")
+                draw(name,path,lambda p=path,e=engine:self.retry(p,e),"重试",missing=True,engine=engine)
         if recent:
             self.text(self.entries,"最近使用",15,MUTED,True).pack(anchor="w",padx=u(20),pady=(u(18),u(4)))
             for path in recent:
                 draw(Path(path).name or path,path,lambda p=path:self.add(p),"重新添加")
 
-    def retry(self,path):
+    def retry(self,path,engine="codex"):
         try:
-            self.panel.retry(path)
+            self.panel.retry(path,engine)
             self.update_panel()
         except (OSError,ValueError,RuntimeError,Problem) as exc:
             self.alert(exc.text if isinstance(exc,Problem) else "目录仍不可用，请检查磁盘或文件夹位置。")
 
-    def forget_unavailable(self,path):
+    def forget_unavailable(self,path,engine="codex"):
         if messagebox.askyesno("移除记录",f"从轻连移除此目录的记录？\n{path}",parent=self.root):
-            self.panel.forget_unavailable(path)
+            self.panel.forget_unavailable(path,engine)
             self.update_panel()
 
-    def add(self,path=None):
-        path=path or filedialog.askdirectory(parent=self.root,title="选择 Codex 项目文件夹",mustexist=True)
+    def add_menu(self):
+        if self.panel:
+            try:
+                self.tool_menu.tk_popup(self.add_button.winfo_rootx(),
+                                        self.add_button.winfo_rooty()+self.add_button.winfo_height())
+            finally:
+                self.tool_menu.grab_release()
+
+    def add(self,path=None,*,engine="codex"):
+        tool="OpenCode" if engine=="opencode" else "Codex"
+        if not path and engine=="opencode":
+            from opencode_bridge import find_opencode
+            try:
+                find_opencode()
+            except Problem as exc:
+                self.alert(exc.text)
+                return
+        path=path or filedialog.askdirectory(parent=self.root,title=f"选择 {tool} 项目文件夹",mustexist=True)
         if not path:
             return
         try:
-            self.panel.add(path)
+            self.panel.add(path,engine=engine)
             if self.search_box.winfo_manager():
                 self.close_search()
             self.page(0)
@@ -605,7 +629,7 @@ class Window:
             self.alert(exc.text if isinstance(exc,Problem) else "无法访问项目文件夹，请重新选择。")
 
     def remove(self,key,name="此项目"):
-        if not messagebox.askyesno("移除项目",f"从轻连移除「{name}」？\n电脑文件和 Codex 历史会话将保留。",parent=self.root):
+        if not messagebox.askyesno("移除项目",f"从轻连移除「{name}」？\n电脑文件和工具中的历史会话将保留。",parent=self.root):
             return
         try:
             self.panel.remove(key,forget=True)

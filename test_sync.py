@@ -45,6 +45,72 @@ class SyncTests(unittest.TestCase):
     def post(self, route, **data):
         return self.host.dispatch("/"+route,"Bearer "+self.token,data)
 
+    def test_opencode_isolation_and_visible_text(self):
+        root = self.root/"0"
+        key = self.projects.add(root,engine="opencode")
+        self.assertNotEqual(key,self.keys[0])
+        self.assertEqual(key,self.projects.add(root,engine="opencode"))
+        self.assertEqual(self.post("status")["projects"][-1]["engine"],"opencode")
+        bridge = self.projects.items[key]
+        session = dict(id="ses_ok",title="Open",directory=str(root),time=dict(updated=4500))
+        outside = dict(session,id="ses_bad",directory=str(self.root/"1"))
+        def api(route, body=None, **query):
+            if route=="/session":
+                return [outside,session,dict(session,parentID="ses_first"),
+                        dict(session,time=dict(updated=5000,archived=6000))]
+            if route=="/session/status":return {}
+            if route=="/session/ses_ok":return session
+            if route=="/session/ses_bad":return outside
+            if route=="/session/ses_ok/message" and body is None:
+                return [
+                    dict(info=dict(id="msg_1",role="user",summary={"title":"summary"}),
+                         parts=[dict(type="text",text="hello"),dict(type="text",text="system",synthetic=True)]),
+                    dict(info=dict(parentID="msg_1",role="assistant",finish="stop"),
+                         parts=[dict(type="reasoning",text="hidden"),dict(type="tool",text="hidden"),
+                                dict(type="text",text="OK")])]
+            raise AssertionError(route)
+        bridge.api=Mock(side_effect=api)
+        mixed=self.post("inbox",projectIds=[self.keys[0],key])
+        self.assertEqual([r["id"] for r in mixed["threads"]],["ses_ok","test"])
+        self.assertEqual(mixed["threads"][0]["updated"],4)
+        self.assertNotIn(str(root),str(mixed))
+        rows=self.post("read",projectId=key,id="ses_ok")["messages"]
+        self.assertEqual(rows,[dict(role="me",text="hello",turnId="msg_1"),
+            dict(role="opencode",text="OK",turnId="msg_1",phase="final_answer")])
+        for tid in ("ses_bad","ses_ok/../abort","invalid"):
+            for route in ("read","send"):
+                with self.assertRaises(Problem):
+                    self.post(route,projectId=key,id=tid,text="no")
+        self.projects.set_visible(key,False)
+        with self.assertRaises(Problem):
+            self.post("read",projectId=key,id="ses_ok")
+        self.assertIn(self.keys[0],[p["id"] for p in self.post("status")["projects"]])
+
+    def test_opencode_read_race_and_preflight(self):
+        key=self.projects.add(self.root/"1",engine="opencode")
+        adapter=self.projects.items[key]
+        session=dict(id="ses_id",directory=str(adapter.root))
+        restricted=[dict(permission="*",pattern="*",action="deny")]
+        rules=restricted+[dict(permission="edit",pattern="*",action="allow")]
+        def api(route, body=None, **query):
+            if route=="/agent":return [dict(name="plan",permission=rules)]
+            if route=="/session/ses_id":return session
+            if route=="/session/status":return {}
+            if route=="/session/ses_id/message" and body is None:
+                adapter.busy=None
+                return [dict(info=dict(role="user",id="msg_1"),parts=[dict(type="text",text="hello")])]
+            raise AssertionError(route)
+        adapter.api=Mock(side_effect=api)
+        adapter.busy="ses_id"
+        self.assertTrue(self.post("read",projectId=key,id="ses_id")["busy"])
+        with self.assertRaises(Problem):
+            self.post("send",projectId=key,id="ses_id",text="no")
+        rules.pop()
+        session["permission"]=[dict(permission="bash",pattern="*",action="allow")]
+        with self.assertRaises(Problem):
+            self.post("send",projectId=key,id="ses_id",text="no")
+        self.assertIsNone(adapter.busy)
+
     def test_shared_reader_and_version(self):
         self.assertEqual(self.post("status")["syncVersion"],1)
         result=self.post("inbox",projectIds=self.keys+self.keys)

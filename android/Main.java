@@ -326,7 +326,7 @@ public final class Main extends Activity {
         ImageView icon=new ImageView(this);icon.setImageResource(getApplicationInfo().icon);
         root.addView(icon,dp(76),dp(76));gap(root,22);
         root.addView(label("轻连",36,INK,true));gap(root,8);
-        root.addView(label("在手机上继续电脑里的 Codex 对话",18,GRAY,false));gap(root,36);
+        root.addView(label("在手机上继续电脑里的编程对话",18,GRAY,false));gap(root,36);
         root.addView(label("1   电脑运行 LightLink.exe，添加项目\n2   首次配对时连接同一局域网\n3   扫描电脑管理页上的二维码",16,INK,false));gap(root,28);
         root.addView(button("扫码连接电脑",true,v->requestScan()));
     }
@@ -393,6 +393,10 @@ public final class Main extends Activity {
     }
     boolean connectedPage(){return screen.equals("list")||screen.equals("chat");}
     boolean online(){return state==Connection.ONLINE;}
+    String assistantName(String key){
+        JSONObject p=projects.get(key);
+        return p!=null&&"opencode".equals(p.optString("engine"))?"OpenCode":"Codex";
+    }
     String projectName(){
         JSONObject p=projects.get(project);
         return p==null?"未共享项目":p.optString("name");
@@ -671,7 +675,7 @@ public final class Main extends Activity {
         ((GradientDrawable)field.getBackground()).setStroke(Math.max(1,dp(1)),LINE);
         field.setPadding(dp(13),dp(3),dp(5),dp(3));
         draft=new EditText(this);draft.setBackground(null);draft.setTextColor(INK);
-        draft.setHint("给 Codex 发消息");draft.setHintTextColor(GRAY);draft.setTextSize(16);draft.setMaxLines(5);
+        draft.setHint("给 "+assistantName(project)+" 发消息");draft.setHintTextColor(GRAY);draft.setTextSize(16);draft.setMaxLines(5);
         draft.setMinHeight(dp(42));draft.setPadding(0,dp(6),dp(4),dp(6));
         draft.setText(drafts.get(draftKey()));draft.setSelection(draft.length());
         field.addView(draft,flex());
@@ -805,13 +809,19 @@ public final class Main extends Activity {
         }else{
             if(line.header){
                 LinearLayout byline=row(true);
-                ImageView mark=new ImageView(this);
-                int icon=getResources().getIdentifier("blossom","drawable",getPackageName());
-                if(icon!=0)mark.setImageResource(icon);
-                mark.setImageTintList(android.content.res.ColorStateList.valueOf(dark?Color.WHITE:Color.BLACK));
-                mark.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-                byline.addView(mark,dp(30),dp(30));byline.addView(new Space(this),dp(6),1);
-                byline.addView(label("Codex",15,INK,true),flex());
+                String assistant=assistantName(project);
+                if(assistant.equals("OpenCode")){
+                    byline.addView(new Glyph(this,"terminal",INK,22,30,null,null),dp(30),dp(30));
+                }else{
+                    ImageView mark=new ImageView(this);
+                    int icon=getResources().getIdentifier("blossom","drawable",getPackageName());
+                    if(icon!=0)mark.setImageResource(icon);
+                    mark.setImageTintList(android.content.res.ColorStateList.valueOf(dark?Color.WHITE:Color.BLACK));
+                    mark.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                    byline.addView(mark,dp(30),dp(30));
+                }
+                byline.addView(new Space(this),dp(6),1);
+                byline.addView(label(assistant,15,INK,true),flex());
                 byline.addView(copyButton("复制全文",TextUtils.join("\n\n",line.answer)));cell.addView(byline);
             }
             if(line.progress>0){
@@ -832,7 +842,7 @@ public final class Main extends Activity {
     void showChat(JSONObject result)throws Exception{
         List<ChatRows.Row> lines=ChatRows.group(transcript.apply(result));busy=result.optBoolean("busy");
         String err=result.optString("error","");
-        info.setText(!err.isEmpty()?err:busy?"Codex 正在回复…":"");
+        info.setText(!err.isEmpty()?err:busy?assistantName(project)+" 正在回复…":"");
         if(!loaded&&err.isEmpty())rememberThread();
         loaded=true;paintStatus();
         boolean bottom=rendered.isEmpty()||body.getHeight()-scroll.getHeight()-scroll.getScrollY()<dp(80);
@@ -900,7 +910,7 @@ public final class Main extends Activity {
         if(drafts.pending(draftKey())!=null){
             String key=draftKey();int g=generation;
             DraftBook.Pending pending=drafts.pending(key);
-            dialog().setTitle("上次消息可能已送达").setMessage("请先核对历史记录。继续发送可能让 Codex 重复执行。")
+            dialog().setTitle("上次消息可能已送达").setMessage("请先核对历史记录。继续发送可能导致重复执行。")
                 .setPositiveButton("仍然发送",(d,i)->{
                     if(g==generation&&pending==drafts.pending(key)&&!awaitingReceipt&&online()&&projects.containsKey(project)){
                         drafts.rejected(key);send();

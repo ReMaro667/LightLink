@@ -43,6 +43,8 @@ final class Glyph extends View {
         case "check": line(c,-8,0,-2,6);line(c,-2,6,8,-6);break;
         case "chevron": line(c,-6,-3,0,3);line(c,0,3,6,-3);break;
         case "search": c.drawCircle(-2,-2,6.8f,pen);line(c,3,3,9,9);break;
+        case "terminal":
+            rect(c,-10,-9,10,9,3);line(c,-6,-3,-3,0);line(c,-3,0,-6,3);line(c,0,3,5,3);break;
         case "monitor": rect(c,-10,-8,10,5,2);line(c,0,5,0,9);line(c,-4,9,4,9);break;
         case "folder":
             path.moveTo(-9,-7);path.lineTo(-3,-7);path.lineTo(0,-4);path.lineTo(9,-4);

@@ -209,6 +209,23 @@ class PortableCache(unittest.TestCase):
         self.assertFalse(self.launch().host.projects.describe())
         self.assertIn(str(self.project),self.launch().recent)
 
+    def test_opencode_and_codex_can_share_one_folder(self):
+        app=self.launch()
+        app.add(self.project)
+        app.add(self.project,engine="opencode")
+        entries=app.host.projects.describe()
+        self.assertEqual([p["engine"] for p in entries],["codex","opencode"])
+        app.set_visible(entries[1]["id"],False)
+        records=json.loads(self.file.read_text("utf8"))
+        self.assertEqual(records["shared"],[str(self.project)])
+        self.assertEqual(records["opencode"],[{"path":str(self.project),"visible":False}])
+        reopened=self.launch()
+        visible=reopened.host.projects.describe()
+        self.assertEqual([p["engine"] for p in visible],["codex"])
+        key=reopened.host.projects.describe(local=True)[1]["id"]
+        reopened.remove(key,forget=True)
+        self.assertEqual(len(self.launch().host.projects.describe(local=True)),1)
+
     def test_portable_visibility(self):
         app=self.launch()
         app.add(self.project)
