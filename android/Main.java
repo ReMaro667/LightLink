@@ -57,6 +57,9 @@ public final class Main extends Activity {
     TextView receiptNote,accessNote,review;
     JSONObject pendingReview;
     Dialog reviewSheet;
+    QuestionCard questionCard;
+    LinearLayout composer;
+    EditText dictationTarget;
     boolean deciding;
     TextView jump;
     final List<ChatRows.Row> rendered=new ArrayList<>();
@@ -113,7 +116,7 @@ public final class Main extends Activity {
     void gap(LinearLayout l,int h){l.addView(new Space(this),-1,dp(h));}
     void pop(String s){Toast.makeText(this,s,Toast.LENGTH_LONG).show();}
     void reset(String name){
-        clearReview();deciding=false;
+        clearReview();questionCard=null;composer=null;dictationTarget=null;deciding=false;
         generation++; screen=name; version=""; polling=false;loaded=false;busy=false;
         rendered.clear();transcript.clear();disclosures.clear();
         ui.removeCallbacks(refresh); ui.removeCallbacks(ping);stopCam(); preview=null;
@@ -184,7 +187,7 @@ public final class Main extends Activity {
     void focusDraft(){
         EditText input=draft;
         if(input!=null)input.postDelayed(()->{
-            if(input!=draft||!visible||sidebar==null||sidebar.opened)return;
+            if(input!=draft||questionCard!=null||!visible||sidebar==null||sidebar.opened)return;
             input.requestFocus();
             getSystemService(android.view.inputmethod.InputMethodManager.class).showSoftInput(input,0);
         },235);
@@ -522,13 +525,16 @@ public final class Main extends Activity {
         return "";
     }
     void paintReview(){
-        if(!online()||!projects.containsKey(project)||(!writable()&&!isQuestion(pendingReview)))clearReview();
+        if(!online()||!projects.containsKey(project)||!writable())clearReview();
+        if(questionCard!=null){
+            if(!projects.containsKey(project))updateQuestion(null);
+            else questionCard.paint();
+        }
         String other=waitingProject();
         boolean here=pendingReview!=null;
         review.setVisibility(online()&&(here||!other.isEmpty())?View.VISIBLE:View.GONE);
         enable(review,!deciding&&!sending);
-        if(here&&isQuestion(pendingReview))review.setText(deciding?"正在核对桌面回答…":"待回答 · Codex 桌面提问    选择");
-        else if(here)review.setText(deciding?"正在提交审批…":"待审批 · "+pendingReview.optString("kind")+"    查看");
+        if(here)review.setText(deciding?"正在提交审批…":"待审批 · "+pendingReview.optString("kind")+"    查看");
         else if(!other.isEmpty())review.setText("待审批 · "+projects.get(other).optString("name")+"    前往");
     }
     void showReview(){
@@ -545,7 +551,6 @@ public final class Main extends Activity {
             return;
         }
         JSONObject request=pendingReview;
-        if(isQuestion(request)){showQuestion(request);return;}
         LinearLayout content=sheet("审批"+request.optString("kind"));reviewSheet=sheet;
         content.addView(label(machine+" · "+projectName()+" · "+assistantName(project),14,GRAY,true));
         gap(content,10);
@@ -571,76 +576,62 @@ public final class Main extends Activity {
         once.setFilterTouchesWhenObscured(true);
         buttons.addView(once,flex());content.addView(buttons);
     }
-    boolean isQuestion(JSONObject request){
-        return request!=null&&request.optJSONArray("questions")!=null;
+    void hideInput(){
+        getSystemService(android.view.inputmethod.InputMethodManager.class).hideSoftInputFromWindow(root.getWindowToken(),0);
     }
-    void showQuestion(JSONObject request){
-        JSONArray questions=request.optJSONArray("questions");
-        if(questions==null||questions.length()==0||questions.length()>10)return;
-        LinearLayout content=sheet("回答桌面提问");reviewSheet=sheet;
-        content.addView(label(machine+" · "+projectName()+" · Codex",14,GRAY,true));
-        gap(content,6);
-        content.addView(label("将在电脑当前打开的 Codex 对话中选择并发送。回答可能影响电脑接下来的操作。",14,GRAY,false));
-        int[] selected=new int[questions.length()];
-        Arrays.fill(selected,-1);
-        TextView submit=button("提交到电脑",true,v->submitReview(request,null,selected));
-        submit.setFilterTouchesWhenObscured(true);
-        enable(submit,false);
-        for(int i=0;i<questions.length();i++){
-            final int pos=i;
-            JSONObject q=questions.optJSONObject(i);
-            JSONArray options=q==null?null:q.optJSONArray("options");
-            if(options==null||options.length()==0||options.length()>20){closeSheet();return;}
-            gap(content,18);
-            String prefix=questions.length()==1?"":(i+1)+" / "+questions.length()+"   ";
-            content.addView(label(prefix+q.optString("title"),17,INK,true));
-            RadioGroup group=new RadioGroup(this);
-            group.setOrientation(LinearLayout.VERTICAL);
-            group.setOnCheckedChangeListener((g,id)->{
-                RadioButton checked=g.findViewById(id);
-                selected[pos]=checked==null?-1:g.indexOfChild(checked);
-                for(int j=0;j<g.getChildCount();j++){
-                    RadioButton option=(RadioButton)g.getChildAt(j);
-                    boolean chosen=j==selected[pos];
-                    box(option,chosen?MINT:SUB,13);option.setTextColor(chosen?ACCENT:INK);
-                }
-                for(int choice:selected)if(choice<0){enable(submit,false);return;}
-                enable(submit,true);
-            });
-            for(int j=0;j<options.length();j++){
-                RadioButton option=new RadioButton(this);
-                option.setId(View.generateViewId());
-                option.setText(options.optString(j));option.setTextSize(16);option.setTextColor(INK);
-                option.setMinHeight(dp(52));option.setPadding(dp(8),dp(10),dp(12),dp(10));
-                option.setButtonTintList(android.content.res.ColorStateList.valueOf(ACCENT));
-                option.setFilterTouchesWhenObscured(true);box(option,SUB,13);
-                RadioGroup.LayoutParams lp=new RadioGroup.LayoutParams(-1,-2);
-                lp.topMargin=dp(8);group.addView(option,lp);
+    void dictate(QuestionCard card){
+        if(card!=questionCard||card.custom==null||deciding)return;
+        android.content.Intent intent=new android.content.Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        intent.putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL,android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+        dictationTarget=card.custom;
+        try{startActivityForResult(intent,42);}
+        catch(android.content.ActivityNotFoundException e){dictationTarget=null;pop("未找到语音输入服务，请使用键盘");}
+    }
+    protected void onActivityResult(int code,int result,android.content.Intent data){
+        super.onActivityResult(code,result,data);
+        if(code!=42)return;
+        EditText target=dictationTarget;dictationTarget=null;
+        if(target==null||questionCard==null||target!=questionCard.custom||result!=RESULT_OK||data==null)return;
+        ArrayList<String> words=data.getStringArrayListExtra(android.speech.RecognizerIntent.EXTRA_RESULTS);
+        if(words!=null&&!words.isEmpty())target.setText(words.get(0));
+    }
+    void updateQuestion(JSONObject request){
+        if(composer==null)return;
+        if(request!=null){
+            JSONArray qs=request.optJSONArray("questions");
+            if(qs==null||qs.length()==0||qs.length()>10||request.optString("id").isEmpty()
+                    ||!tid.equals(request.optString("threadId")))request=null;
+            else for(int i=0;i<qs.length();i++){
+                JSONObject q=qs.optJSONObject(i);
+                if(q==null||q.optString("title").isEmpty()||q.optJSONArray("options")==null){request=null;break;}
             }
-            content.addView(group);
         }
-        gap(content,18);content.addView(submit);
+        if(questionCard!=null){
+            if(request!=null&&request.optString("id").equals(questionCard.request.optString("id")))return;
+            root.removeView(questionCard);questionCard=null;dictationTarget=null;
+            composer.setVisibility(View.VISIBLE);
+        }
+        if(request!=null){
+            hideInput();draft.clearFocus();composer.setVisibility(View.GONE);
+            questionCard=new QuestionCard(this,request);
+            root.addView(questionCard,root.indexOfChild(composer),new LinearLayout.LayoutParams(-1,-2));
+        }
     }
     void decide(JSONObject request,boolean allow){
-        if(!isQuestion(request))submitReview(request,allow?"once":"reject",null);
+        if(request==pendingReview&&request!=null)submitReview(request,allow?"once":"reject",null);
     }
-    void submitReview(JSONObject request,String decision,int[] choices){
-        if(deciding||request!=pendingReview||!online()||!projects.containsKey(project)
-                ||!tid.equals(request.optString("threadId")))return;
-        boolean question=isQuestion(request);
-        if(question!=(choices!=null)||(!question&&!writable()))return;
-        JSONArray indices=new JSONArray();
-        if(question){
-            if(choices.length!=request.optJSONArray("questions").length())return;
-            for(int index:choices){if(index<0)return;indices.put(index);}
-        }
+    void submitReview(JSONObject request,String decision,JSONArray answers){
+        boolean question=answers!=null;
+        if(deciding||sending||!online()||!projects.containsKey(project)||!tid.equals(request.optString("threadId")))return;
+        if(question?(questionCard==null||questionCard.request!=request):(request!=pendingReview||!writable()))return;
+        if(question)info.setText("正在发送回答…");
         deciding=true;closeSheet();paintReview();
         Link server=link;String key=project,id=tid;int g=generation;
         net.execute(()->{
             String failure="";
             try{
                 JSONObject data=new JSONObject().put("projectId",key).put("id",id);
-                if(question)server.post("answer",data.put("questionId",request.getString("id")).put("choices",indices));
+                if(question)server.post("answer",data.put("questionId",request.getString("id")).put("answers",answers));
                 else server.post("approval",data.put("approvalId",request.getString("id")).put("decision",decision));
             }catch(Link.Rejected e){failure=e.getMessage();}
             catch(Exception e){failure="未能确认提交结果，请核对会话。不会自动重发。";}
@@ -650,7 +641,9 @@ public final class Main extends Activity {
                 deciding=false;
                 if(request==pendingReview)clearReview();
                 if(!problem.isEmpty())pop(problem);
-                else if(question)pop("电脑已收到回答");
+                else if(question&&questionCard!=null&&questionCard.request==request){
+                    updateQuestion(null);info.setText("回答已发送");
+                }
                 version="";paintStatus();refresh();ping();
             });
         });
@@ -665,7 +658,8 @@ public final class Main extends Activity {
         String alert=online()?chat&&!known?"项目已停止共享，请从侧栏切换会话":""
                 :state==Connection.CHECKING?"":connectionDetails()+"，点此切换电脑";
         banner.setText(alert);banner.setVisibility(alert.isEmpty()?View.GONE:View.VISIBLE);
-        headline.setVisibility(chat&&known?View.VISIBLE:View.GONE);
+        headline.setVisibility(chat&&known&&questionCard==null?View.VISIBLE:View.GONE);
+        info.setVisibility(questionCard!=null&&info.length()==0?View.GONE:View.VISIBLE);
         enable(newChat,online()&&!projects.isEmpty());
         sidebar.refresh(false);
         if(chat){
@@ -675,7 +669,7 @@ public final class Main extends Activity {
             boolean uncertain=drafts.pending(draftKey())!=null&&!sending;
             receiptNote.setVisibility(uncertain&&known?View.VISIBLE:View.GONE);
             if(uncertain)receiptNote.setText(awaitingReceipt?"正在核对发送结果，消息不会自动重发":"未能确认送达，请先检查会话，避免重复发送");
-            enable(send,online()&&known&&!sending&&!busy&&!awaitingReceipt&&(tid.isEmpty()||loaded));
+            enable(send,online()&&known&&questionCard==null&&!deciding&&!sending&&!busy&&!awaitingReceipt&&(tid.isEmpty()||loaded));
         }else{
             body.removeAllViews();gap(body,45);
             String text=!online()?connectionDetails():projects.isEmpty()?"请在电脑上启用共享项目":
@@ -832,7 +826,7 @@ public final class Main extends Activity {
         awaitingReceipt=drafts.pending(draftKey())!=null;
         receiptNote=label("",13,WARN,false);
         receiptNote.setPadding(0,dp(5),0,dp(6));root.addView(receiptNote);
-        LinearLayout compose=row(true);
+        LinearLayout compose=row(true);composer=compose;
         compose.addView(action("plus","选择项目新建",v->sidebar.show(Sidebar.Fold.CREATE)),dp(44),dp(44));
         compose.addView(new Space(this),dp(8),1);
         LinearLayout field=row(true);box(field,dark?0xff1d1d20:BG,24);
@@ -1006,14 +1000,14 @@ public final class Main extends Activity {
     void showChat(JSONObject result)throws Exception{
         List<ChatRows.Row> lines=ChatRows.group(transcript.apply(result));busy=result.optBoolean("busy");
         JSONObject approval=result.optJSONObject("approval");
-        if(approval==null)approval=result.optJSONObject("desktopQuestion");
+        updateQuestion(result.optJSONObject("question"));
         if(approval==null||!tid.equals(approval.optString("threadId"))||approval.optString("id").isEmpty()){
             clearReview();
         }else if(pendingReview==null||!approval.optString("id").equals(pendingReview.optString("id"))){
             clearReview();pendingReview=approval;
         }
         String err=result.optString("error","");
-        info.setText(!err.isEmpty()?err:isQuestion(pendingReview)?"请在电脑上保持对应提问可见":pendingReview!=null?"等待你的决定":busy?assistantName(project)+" 正在回复…":"");
+        info.setText(!err.isEmpty()?err:pendingReview!=null?"等待你的决定":questionCard!=null?(deciding?"正在发送回答…":""):busy?assistantName(project)+" 正在回复…":"");
         if(!loaded&&err.isEmpty())rememberThread();
         loaded=true;paintStatus();
         boolean bottom=rendered.isEmpty()||body.getHeight()-scroll.getHeight()-scroll.getScrollY()<dp(80);
@@ -1076,7 +1070,7 @@ public final class Main extends Activity {
     }
     void send(){
         String content=draft.getText().toString().trim();
-        if(content.isEmpty()||sending||busy||awaitingReceipt||!online()||!projects.containsKey(project))return;
+        if(content.isEmpty()||questionCard!=null||deciding||sending||busy||awaitingReceipt||!online()||!projects.containsKey(project))return;
         if(content.codePointCount(0,content.length())>8000){pop("单条消息最多 8000 字，请分段发送");return;}
         if(drafts.pending(draftKey())!=null){
             String key=draftKey();int g=generation;
@@ -1124,6 +1118,7 @@ public final class Main extends Activity {
     }
     void back(){
         if(sidebar!=null&&sidebar.opened){sidebar.back();return;}
+        if(questionCard!=null&&!questionCard.collapsed){questionCard.fold(true);return;}
         if(connectedPage()){rememberPosition();moveTaskToBack(true);}
         else if(screen.equals("scan"))cancelScan();
         else if(!screen.equals("pair"))finish();

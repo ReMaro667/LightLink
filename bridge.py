@@ -27,7 +27,7 @@ from reportlab.graphics.barcode.qr import QrCodeWidget
 from sync_probe import Server
 from link_error import Problem
 from approvals import Gate, codex_decision
-from desktop_questions import DesktopQuestions, replies
+from phone_questions import Question, replies
 
 log = logging.getLogger("lightlink")
 
@@ -71,7 +71,7 @@ def public_message(role, text, turn_id, phase=None):
     return row
 
 
-def public_history(thread):
+def public_history(thread, card=None):
     """Only send chat text and grouping metadata, never raw App Server events."""
     rows = []
     for turn in reversed(thread["turns"]):
@@ -79,11 +79,13 @@ def public_history(thread):
             kind = item["type"]
             if kind not in ("userMessage", "agentMessage"):
                 continue
+            if card and turn.get("id")==card.turn and item.get("id")==card.item and kind=="agentMessage":
+                continue
             text = item.get("text") or "".join(c.get("text", "") for c in item.get("content", [])
                                                 if isinstance(c, dict))
             answers = replies(item)
             if answers:
-                text = "\n".join(f"{title}\n{answer}" for _,_,title,answer in answers)
+                text = "\n".join(f"{title}\n{answer}" for title,answer in answers)
             if not text.strip():
                 continue
             role = "me" if kind == "userMessage" else "codex"
@@ -97,9 +99,13 @@ class TurnPreview:
     """Ephemeral text for a phone-initiated turn. The final transcript stays authoritative."""
     def __init__(self, tid, turn_id, history, prompt):
         self.tid, self.turn_id = tid, turn_id
+        answers = replies(dict(type="userMessage",content=[dict(text=prompt)]))
+        if answers:
+            prompt = "\n".join(f"{title}\n{answer}" for title,answer in answers)
         self.base = history[-99:] + [public_message("me", prompt, turn_id)]
         self.parts = {}
         self.phases = {}
+        self.responses = set()
 
     def receive(self, event):
         params = event.get("params") or {}
@@ -116,26 +122,31 @@ class TurnPreview:
                 self.phases[item["id"]] = item.get("phase")
         elif method == "item/completed":
             item = params.get("item") or {}
+            answered = replies(item)
+            if answered and isinstance(item.get("id"),str):
+                self.parts[item["id"]] = ["\n".join(f"{title}\n{answer}" for title,answer in answered)]
+                self.responses.add(item["id"])
             if (item.get("type") == "agentMessage" and isinstance(item.get("id"),str)
                     and isinstance(item.get("text"),str)):
                 self.parts[item["id"]] = [item["text"]]
                 if item.get("phase"):
                     self.phases[item["id"]] = item["phase"]
 
-    def items(self):
-        rows = [public_message("codex", "".join(parts), self.turn_id, self.phases.get(key))
-                for key, parts in self.parts.items()]
+    def items(self, card=None):
+        rows = [public_message("me" if key in self.responses else "codex", "".join(parts), self.turn_id, self.phases.get(key))
+                for key, parts in self.parts.items() if not card or key!=card.item]
         return (self.base + [row for row in rows if row["text"].strip()])[-100:]
 
 
 class Bridge:
     def __init__(self, root, reader=None):
         self.root = Path(root).resolve()
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.busy = None
         self.preview = None
         self.gate = Gate()
-        self.desktop_questions = DesktopQuestions()
+        self.questions = {}
+        self.writer = None
         self.errors = {}
         self.owns_reader = reader is None
         self.reader = reader or Reader()
@@ -174,21 +185,57 @@ class Bridge:
         with self.lock:
             pending = self.busy == tid
             error = self.errors.get(tid, "")
-            items = self.preview.items() if pending and self.preview else None
+            card = next((q for q in self.questions.values() if q.tid==tid and q.valid() and not q.sent),None)
+            items = self.preview.items(card) if pending and self.preview else None
         result = {"busy": pending, "error": error}
         if items is None:
             thread = self.history(tid)
-            items = public_history(thread)
-            question = self.desktop_questions.view(thread,tid)
-            if question:
-                result["desktopQuestion"] = question
+            if card and (not thread["turns"] or thread["turns"][-1]["id"]!=card.turn):
+                card = None
+            items = public_history(thread,card)
+        if card:
+            result["question"] = card.public()
         return dict(result,messages=items)
 
-    def start(self, tid, prompt):
-        if not isinstance(prompt, str) or not 0 < len(prompt.strip()) <= 8000:
+    def answer(self,data):
+        with self.lock:
+            key = data.get("questionId")
+            card = self.questions.get(key) if isinstance(key,str) else None
+            if not card or card.tid!=data.get("id") or card.sent or not card.valid() or card.gate is not self.gate:
+                raise Problem(409,"提问已失效或已回答，请刷新会话")
+            if card.gate.view(card.tid):
+                raise Problem(409,"请先处理当前会话的操作审批，再回答问题")
+            values = card.decode(data.get("answers"))
+            if self.busy!=card.tid or not self.writer:
+                if self.busy or card.rpc is not None:
+                    raise Problem(409,"会话状态正在变化，请稍后重试")
+                if all(v is None for v in values):
+                    self.questions.pop(key)
+                    return {"ok":True}
+                # An async tool does not keep the turn open. Only an explicit phone
+                # answer may start a continuation, and only in the same unchanged thread.
+                self.start(card.tid,card.message(values),followup=card)
+                return {"ok":True}
+            card.sent = True
+            try:
+                card.send(self.writer,values)
+            except (OSError,ValueError):
+                card.resolve(False)
+            if card.done.is_set():
+                self.questions.pop(key,None)
+        if not card.done.wait(12) or not card.accepted:
+            raise Problem(409,"未确认回答送达，请核对会话。不会自动重发")
+        return {"ok":True}
+
+    def start(self, tid, prompt, *, followup=None):
+        if not isinstance(prompt, str) or not prompt.strip() or (followup is None and len(prompt)>8000):
             raise Problem(400, "请输入 1 到 8000 字")
         gate = self.gate
-        history = public_history(self.history(tid)) if tid is not None else []
+        thread = self.history(tid) if tid is not None else None
+        if followup and (not thread["turns"] or thread["turns"][-1]["id"]!=followup.turn
+                         or followup.gate is not gate or not followup.valid()):
+            raise Problem(409,"原提问已失效，请刷新会话")
+        history = public_history(thread) if thread else []
         with self.lock:
             if self.busy:
                 raise Problem(409, "上一条请求仍在执行，请稍后再试")
@@ -224,31 +271,70 @@ class Bridge:
                             or not sandbox.get("excludeSlashTmp") or not session.get("cwd")
                             or Path(session["cwd"]).resolve()!=self.root or gate.cancelled):
                         raise Problem(409,"Codex 未启用项目沙箱和手动审批，本次未发送")
+                if gate.cancelled:
+                    raise Problem(409,"项目授权已失效")
                 turn = writer.call("turn/start", threadId=tid,
                                    input=[dict(type="text", text=prompt)])["turn"]
                 self.errors.pop(tid, None)
                 self.busy = tid
+                self.writer = writer
+                self.questions = {k:q for k,q in self.questions.items() if q.tid!=tid and q.valid()}
                 self.preview = TurnPreview(tid, turn["id"], history, prompt)
                 changes = {}
-                writer.on_request = lambda event: codex_decision(gate,self.root,tid,turn["id"],event,changes)
+                def handle(event):
+                    if event["method"]=="item/tool/requestUserInput":
+                        p = event.get("params") or {}
+                        if p.get("threadId")==tid and p.get("turnId")==turn["id"] and not gate.cancelled:
+                            try:
+                                q = Question(tid,turn["id"],gate,p.get("itemId"),p.get("questions"),event["id"])
+                            except ValueError:
+                                return {"answers":{}}
+                            with self.lock:
+                                self.questions[q.key]=q
+                            return Server.DEFER
+                        return {"answers":{}}
+                    return codex_decision(gate,self.root,tid,turn["id"],event,changes)
+                writer.on_request = handle
                 log.info("已发送消息，等待 Codex 回复")
-                threading.Thread(target=self.finish, args=(stack, writer, tid, turn["id"], changes),
+                threading.Thread(target=self.finish, args=(stack, writer, tid, turn["id"], changes, gate),
                                  daemon=True).start()
                 return {"id": tid}
             except Exception:
                 self.busy = None
+                self.writer = None
                 self.preview = None
                 stack.close()
                 raise
 
-    def finish(self, stack, writer, tid, turn_id, changes):
+    def finish(self, stack, writer, tid, turn_id, changes, gate):
         error = ""
         try:
             deadline = time.monotonic()+1800
             while True:
-                event = writer.recv(deadline)
+                try:
+                    event = writer.recv(min(deadline,time.monotonic()+1))
+                except queue.Empty:
+                    if time.monotonic()>=deadline:
+                        raise
+                    with self.lock:
+                        for key,q in list(self.questions.items()):
+                            if not q.valid():
+                                self.questions.pop(key)
+                                if q.rpc is not None and q.turn==turn_id:
+                                    writer.send(dict(id=q.rpc,result={"answers":{}}))
+                                q.resolve(False)
+                    continue
                 params = event.get("params") or {}
                 turn = params.get("turn") or {}
+                with self.lock:
+                    if "method" not in event and event.get("id") in self.questions:
+                        q = self.questions.pop(event["id"])
+                        q.resolve("error" not in event)
+                    if event.get("method")=="serverRequest/resolved" and params.get("threadId")==tid:
+                        for key,q in list(self.questions.items()):
+                            if q.rpc is not None and q.rpc==params.get("requestId"):
+                                self.questions.pop(key)
+                                q.resolve(False)
                 if params.get("threadId")==tid and params.get("turnId")==turn_id:
                     item = params.get("item") or {}
                     if event.get("method")=="item/started" and item.get("type")=="fileChange":
@@ -262,13 +348,28 @@ class Bridge:
                     break
                 if event.get("method") in ("item/started","item/agentMessage/delta","item/completed"):
                     with self.lock:
+                        if (event["method"]=="item/completed" and params.get("threadId")==tid
+                                and params.get("turnId")==turn_id and item.get("type")=="agentMessage"
+                                and item.get("delivery")=="async" and item.get("questions") and not gate.cancelled):
+                            try:
+                                q = Question(tid,turn_id,gate,item.get("id"),item["questions"])
+                                self.questions[q.key] = q
+                            except ValueError:
+                                pass
                         self.preview.receive(event)
+            with self.lock:
+                self.writer = None
             writer.call("thread/unsubscribe", threadId=tid)
         except (queue.Empty, RuntimeError, OSError):
             error = "等待结果超时或后台断开，请检查会话记录"
         finally:
             stack.close()
             with self.lock:
+                self.writer = None
+                for key,q in list(self.questions.items()):
+                    if q.turn==turn_id and (error or q.rpc is not None or q.sent or not q.valid()):
+                        self.questions.pop(key)
+                        q.resolve(False)
                 self.busy = None
                 self.preview = None
                 if error:
@@ -757,8 +858,9 @@ class SecureHost(ThreadingHTTPServer):
         with self.projects.access(key) as project:
             if route == "/answer":
                 if not isinstance(project,Bridge):
-                    raise Problem(400,"此项目不支持 Codex 桌面提问")
-                return project.desktop_questions.submit(project,data,lambda:self.validate_read(receipts,key))
+                    raise Problem(400,"此项目不支持 Codex 提问")
+                self.validate_read(receipts,key)
+                return project.answer(data)
             if route == "/list":
                 result = project.list_threads()
                 self.validate_read(receipts,key)

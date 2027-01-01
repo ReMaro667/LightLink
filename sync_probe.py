@@ -22,7 +22,10 @@ def find_codex():
 
 
 class Server:
+    DEFER = object()
+
     def __init__(self, stack, *, startup_options=()):
+        self.send_lock = threading.Lock()
         self.q = queue.Queue()
         self.seq = 0
         self.on_request = None
@@ -46,8 +49,9 @@ class Server:
             self.q.put(None)
 
     def send(self, msg):
-        self.p.stdin.write(json.dumps(msg).encode()+b"\n")
-        self.p.stdin.flush()
+        with self.send_lock:
+            self.p.stdin.write(json.dumps(msg).encode()+b"\n")
+            self.p.stdin.flush()
 
     def recv(self, deadline):
         msg = self.q.get(timeout=max(0,deadline-time.monotonic()))
@@ -55,6 +59,8 @@ class Server:
             raise RuntimeError("server exited")
         if "method" in msg and "id" in msg:
             result = self.on_request(msg) if self.on_request else None
+            if result is self.DEFER:
+                return msg
             if result is not None:
                 self.send(dict(id=msg["id"],result=result))
             else:

@@ -70,19 +70,14 @@ def run(tmp, stack, setup_path=None):
             time.sleep(.01)
         raise AssertionError("no approval")
     item.start=Mock(side_effect=start)
-    turn=dict(id="fixture",status="inProgress",items=[
-        dict(type="userMessage",content=[dict(text="pick one")]),
-        dict(type="agentMessage",delivery="async",id="q",text="pick",questions=[dict(title="Color",options=["red","blue"])])])
-    item.history=lambda _:dict(turns=[turn])
-    actual_read=item.read
-    item.read=lambda thread: ({"messages":[{"role":"codex","text":"ok"}]} if item.gate.view(tid) else actual_read(thread))
-    def select(card,choices):
-        assert choices==[1]
-        answer=dict(questionItemId=json.dumps(["request_user_input_async","q",0]),question="Color",answer="blue")
-        text="<send_user_message_question_reply>"+json.dumps([answer])+"</send_user_message_question_reply>"
-        turn["items"].append(dict(type="userMessage",content=[dict(text=text)]))
-        return "sent"
-    selected=stack.enter_context(patch("desktop_questions.run_card",side_effect=select))
+    from phone_questions import Question
+    q=Question(tid,"fixture",item.gate,"q",[dict(id="pick",question="Color",
+               options=[dict(label="red"),dict(label="blue")])],rpc=19)
+    item.questions[q.key]=q
+    item.writer=Mock()
+    item.busy=tid
+    item.preview=Mock()
+    item.preview.items.return_value=[dict(role="codex",text="ok")]
     stack.callback(host.projects.close)
     threading.Thread(target=host.serve_forever,daemon=True).start()
     stack.callback(host.shutdown)
@@ -111,7 +106,8 @@ def run(tmp, stack, setup_path=None):
     print("PASS directRelay flag on LAN, fallback, remote heartbeat, background and recovery")
     item.start.assert_called_once_with(None,"mobile relay test")
     assert answered==[True],answered
-    selected.assert_called_once()
+    item.writer.send.assert_called_once_with(dict(id=19,result=dict(answers={"pick":{"answers":["blue"]}})))
+    item.busy=None
     print("PASS one-shot approval over relay")
     old=host.relay
     host.configure(None)

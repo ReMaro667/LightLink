@@ -38,8 +38,15 @@ class Fixture(BaseHTTPRequestHandler):
             name="exec_command" if "exec_command" in tools else "shell_command"
             command="powershell.exe -NoProfile -Command \"Write-Output lightlink-check\""
             args={"cmd" if name=="exec_command" else "command":command}
+            if getattr(self.server,"question",False):
+                name="request_user_input_async"
+                args={"questions":[{"title":"Choose color","options":["Blue","Orange"]},
+                                   {"title":"Other requests?"}]}
             item=dict(type="function_call",id="fc_test",call_id="call_test",name=name,arguments=json.dumps(args))
         else:
+            if getattr(self.server,"question",False):
+                self.server.inputs.append(body.get("input",[]))
+                self.server.release.wait(8)
             output=[m.get("output") for m in body.get("input",[]) if m.get("type")=="function_call_output"]
             self.server.output=str(output[-1:])
             item=dict(type="message",id="msg_test",role="assistant",

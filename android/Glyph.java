@@ -29,6 +29,18 @@ final class Glyph extends View {
         c.scale(size/24f,size/24f);
         path.reset();
         switch(kind){
+        case "question":
+            c.drawCircle(0,0,9,pen);
+            path.moveTo(-3,-3);path.cubicTo(-3,-7,4,-7,3,-2);
+            path.cubicTo(3,0,0,0,0,2);c.drawPath(path,pen);c.drawPoint(0,5,pen);break;
+        case "arrow":
+            line(c,-8,0,8,0);line(c,2,-6,8,0);line(c,2,6,8,0);break;
+        case "mic":
+            rect(c,-3.5f,-10,3.5f,3,4);c.drawArc(-7,-8,7,6,0,180,false,pen);
+            line(c,0,6,0,10);line(c,-3,10,3,10);break;
+        case "pen":
+            path.moveTo(-9,9);path.lineTo(-8,4);path.lineTo(5,-9);path.lineTo(9,-5);
+            path.lineTo(-4,8);path.close();c.drawPath(path,pen);line(c,2,-6,6,-2);break;
         case "drawer":
             rect(c,-9,-8,9,8,3);line(c,-3,-8,-3,8);break;
         case "compose":
