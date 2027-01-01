@@ -1,5 +1,6 @@
 """In-window relay settings. Only user-initiated actions access the clipboard."""
 import os
+import time
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog
@@ -121,7 +122,9 @@ class RemotePanel:
         self.url.bind("<<Paste>>",self.paste_url)
         actions=tk.Frame(self.frame,bg=WHITE)
         actions.pack(fill="x",pady=(u(18),0))
-        self.save_button=self.button(actions,"保存预设",self.save,True)
+        self.invite_button=self.button(actions,"生成配对密钥",self.invite,True)
+        self.invite_button.pack(side="right",padx=(u(6),0))
+        self.save_button=self.button(actions,"保存预设",self.save)
         self.save_button.pack(side="right")
         if self.relay:
             self.button(actions,"关闭远程",self.disable).pack(side="left")
@@ -130,12 +133,74 @@ class RemotePanel:
         if self.direct and self.current!=self.direct:
             self.button(actions,"填入自建配置",lambda:self.fill(self.direct)).pack(side="left",padx=u(8))
         self.refresh()
-        self.notice(feedback or "局域网优先。保存后，请在同一网络打开手机端同步配置。",
+        self.notice(feedback or "填好中转地址和主机密钥，点「生成配对密钥」。手机可从外网直接连接。",
                     OK if feedback else MUTED)
 
+    def invite(self):
+        if not self.host:
+            self.notice("请等待电脑端启动完成。",ERROR)
+            return
+        try:
+            setup=self.values()
+            self.store.save(setup)
+            invitation=self.host.invite(setup)
+        except (ValueError,OSError,Problem) as exc:
+            self.notice(exc.text if isinstance(exc,Problem) else str(exc),ERROR)
+            return
+        self.clear_ui("invite")
+        self.invitation=invitation
+        self.header("手机密钥配对","取消密钥",self.cancel_invite)
+        u=self.u
+        self.progress=self.text(self.frame,"",16,ACCENT,True)
+        self.progress.pack(anchor="w",pady=(u(8),u(12)))
+        text=("在原手机「添加电脑」中输入密钥，更新这台电脑的远程设置。换手机请先解除配对。"
+              if invitation.sync else "手机点「输入配对密钥」或「添加电脑」，粘贴下方密钥。无需扫码或连接同一网络。")
+        note=self.text(self.frame,text,14,INK)
+        note.config(wraplength=u(430),justify="left")
+        note.pack(anchor="w",pady=(0,u(14)))
+        self.reveal=False
+        self.key_label=self.text(self.frame,"•"*28,15,INK,True)
+        self.key_label.config(bg=WASH,padx=u(12),pady=u(14),wraplength=u(420),justify="left")
+        self.key_label.pack(fill="x")
+        row=tk.Frame(self.frame,bg=WHITE)
+        row.pack(fill="x",pady=u(14))
+        def toggle():
+            self.reveal=not self.reveal
+            self.key_label.config(text=invitation.code if self.reveal else "•"*28)
+            reveal.config(text="隐藏密钥" if self.reveal else "显示密钥")
+        reveal=self.button(row,"显示密钥",toggle)
+        reveal.pack(side="left")
+        self.copy_invite=self.button(row,"复制配对密钥",self.copy_invitation,True)
+        self.copy_invite.pack(side="right")
+        self.notice("仅限本人使用一次，5 分钟后失效。请通过可信渠道传递，勿公开分享。",MUTED)
+        self.refresh()
+
+    def copy_invitation(self):
+        if self.relay and self.relay.invitation is self.invitation and time.monotonic()<self.invitation.expires:
+            self.copy(self.invitation.code,"配对密钥")
+        else:
+            self.refresh()
+
+    def cancel_invite(self):
+        self.host.cancel_invite(self.invitation)
+        self.show("配对密钥已取消。")
+
     def refresh(self):
+        if self.mode=="invite":
+            relay=self.relay
+            left=int(self.invitation.expires-time.monotonic())
+            if left<=0:
+                self.host.cancel_invite(self.invitation)
+                self.show("配对密钥已过期，请重新生成。")
+            elif not relay or relay.invitation is not self.invitation:
+                self.show("手机已连接，配对密钥已失效。" if self.host.record else "配对密钥已失效。")
+            else:
+                self.progress.config(text=f"中转{relay.status}  ·  剩余 {left//60:02d}:{left%60:02d}")
+                self.copy_invite.config(state="normal" if relay.status=="就绪" else "disabled")
+            return
         if self.mode!="settings":
             return
+        self.invite_button.config(state="normal" if self.host else "disabled")
         paired=bool(self.host and self.host.record)
         kind="自建中转" if self.current and DIRECT_KEY.fullmatch(self.current["secret"]) else "中转"
         status=(kind+" · "+self.relay.status if self.relay else
@@ -222,10 +287,10 @@ class RemotePanel:
                     except OSError:
                         self.show("已更新连接，未能保存独立预设，请检查 data 目录权限。")
                         return
-                self.show("请在同一局域网打开手机端，等待远程设置同步。")
+                self.show("可生成配对密钥，在原手机输入以同步远程设置。局域网内也可自动同步。")
             else:
                 self.store.save(record)
-                self.show("预设已保存。返回共享项目扫码配对，再点“保存并连接”。")
+                self.show("预设已保存。点「生成配对密钥」即可从外网连接。")
         except (ValueError,OSError,Problem) as exc:
             self.notice(exc.text if isinstance(exc,Problem) else str(exc),ERROR)
 
@@ -256,6 +321,9 @@ class RemotePanel:
         self.notice("导入前请先关闭远程连接。" if self.relay else "只迁移中转地址和主机密钥，手机需要重新配对。",MUTED)
 
     def clear_ui(self,mode):
+        if getattr(self,"mode",None)=="invite":
+            self.host.cancel_invite(self.invitation)
+            self.invitation=None
         self.pending=None
         for widget in self.frame.winfo_children():
             widget.destroy()
@@ -344,7 +412,7 @@ class RemotePanel:
         def confirm():
             try:
                 self.store.save(record)
-                self.show("预设已导入。请先配对手机，再保存并连接。")
+                self.show("预设已导入，可直接生成手机配对密钥。")
             except OSError:
                 self.notice("无法保存配置，请检查 data 目录写入权限。",ERROR)
         self.button(self.frame,"确认导入",confirm,True).pack(anchor="e")

@@ -269,6 +269,19 @@ def check():
                 assert panel.values()==preset and not setup.path.exists()
                 click("保存预设")
                 assert setup.load()==preset and not host.relay
+                with patch("relay_client.Relay.start"),patch.object(panel.frame,"clipboard_clear"), \
+                     patch.object(panel.frame,"clipboard_append") as copied:
+                    click("生成配对密钥")
+                    assert panel.mode=="invite" and not host.token and host.relay
+                    assert preset["secret"] not in panel.invitation.code
+                    host.relay.status="就绪"
+                    panel.refresh()
+                    click("复制配对密钥")
+                    assert copied.call_args.args[0].startswith("LLP1:test.example.org:")
+                    assert panel.invitation.code not in app.history.get("1.0","end")
+                    click("取消密钥")
+                    assert host.relay is None and not host.token and panel.mode=="settings"
+                    print("PASS disposable phone pairing key without LAN pairing")
                 panel.url.delete(0,"end")
                 panel.url.insert(0,"https://other.example.org")
                 click("保存预设")
@@ -328,6 +341,11 @@ def check():
                 assert len(shared)==4 and shared[-1]["engine"]=="opencode"
                 assert shared[-1]["id"]!=shared[0]["id"] and "OpenCode" in shared[-1]["name"]
                 project=app.panel.state()["projects"][-1]
+                app.change_downloads(project)
+                assert host.dispatch("/status",auth,{})["projects"][-1]["downloads"]
+                assert json.loads(cache.read_text("utf8"))["downloadEnabled"]==[project["id"]]
+                app.change_downloads(app.panel.state()["projects"][-1])
+                assert not host.dispatch("/status",auth,{})["projects"][-1]["downloads"]
                 app.change_access(project)
                 assert host.dispatch("/status",auth,{})["projects"][-1]["writable"]
                 assert json.loads(cache.read_text("utf8"))["writeEnabled"]==[project["id"]]

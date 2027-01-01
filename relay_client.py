@@ -1,4 +1,5 @@
 """Optional outbound connection to a pinned IP relay or a legacy HTTPS relay."""
+import base64
 import hashlib
 import hmac
 import ipaddress
@@ -11,6 +12,7 @@ import threading
 import time
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.exceptions import InvalidTag
 from websockets.sync.client import connect
 from websockets.exceptions import InvalidStatus
 from bridge import Problem
@@ -79,10 +81,30 @@ def describe_failure(exc):
     return type(exc).__name__
 
 
+class Invitation:
+    """Five-minute bootstrap keys, independent of the normal encrypted channel."""
+    def __init__(self, phone, token=None, fingerprint=""):
+        seed = secrets.token_hex(16)
+        fields = ["LLP2" if token else "LLP1",phone["origin"][8:],seed]
+        if "pin" in phone:
+            fields.append(phone["pin"])
+        if token:
+            # A paired computer can only sync to the phone that still holds its token.
+            fields.extend([phone["ticket"],fingerprint[:16]])
+        self.code = ":".join(fields)
+        self.expires = time.monotonic()+300
+        self.sync = bool(token)
+        def derive(label):
+            return hmac.digest((token or seed).encode(),(label+":"+self.code).encode(),"sha256")
+        if not token:
+            phone["ticket"] = base64.urlsafe_b64encode(derive("ticket")).decode().rstrip("=")
+        self.keys = {k:derive(k).hex() for k in ("request","reply")}
+
+
 class Session:
     """One random epoch per WSS connection. Never reuse an epoch after a restart."""
-    def __init__(self, phone):
-        self.epoch = secrets.token_hex(16)
+    def __init__(self, phone, epoch=None):
+        self.epoch = epoch or secrets.token_hex(16)
         self.incoming = AESGCM(bytes.fromhex(phone["request"]))
         self.outgoing = AESGCM(bytes.fromhex(phone["reply"]))
         self.seen = {}
@@ -123,24 +145,41 @@ class Relay(threading.Thread):
         self.halt = threading.Event()
         self.slots = threading.BoundedSemaphore(8)
         self.status = "连接中"
+        self.invitation = None
 
     def stop(self):
         self.halt.set()
 
     def handle(self, session, frame, ws):
         try:
+            invitation = None
             try:
-                req = session.open(frame)
+                try:
+                    req = session.open(frame)
+                except InvalidTag:
+                    invitation = self.invitation
+                    if not invitation or time.monotonic()>=invitation.expires:
+                        return
+                    # The host consumes the matching invitation atomically. It can
+                    # never authorize a normal API request, even after pairing.
+                    session = Session(invitation.keys, session.epoch)
+                    req = session.open(frame)
             except Exception:
                 # Malformed, unauthenticated, stale or duplicate frame.
                 return
             try:
                 route, data = req["route"], req["data"]
-                if route not in ("/status","/inbox","/list","/read","/send","/approval","/answer") or not isinstance(data,dict):
-                    raise Problem(400,"请求无效")
-                if route == "/send" and "requestId" not in data:
-                    raise Problem(400,"缺少消息编号")
-                result = self.host.dispatch(route, "Bearer "+req["token"], data, relay=self)
+                if invitation:
+                    if route!="/pair" or data!={}:
+                        raise Problem(403,"配对密钥仅用于连接电脑")
+                    result = self.host.claim(self,invitation)
+                else:
+                    if route not in ("/status","/inbox","/list","/read","/send","/approval","/answer",
+                                     "/upload","/files","/download") or not isinstance(data,dict):
+                        raise Problem(400,"请求无效")
+                    if route == "/send" and "requestId" not in data:
+                        raise Problem(400,"缺少消息编号")
+                    result = self.host.dispatch(route, "Bearer "+req["token"], data, relay=self)
                 code = 200
             except Problem as exc:
                 code, result = exc.status, {"error":exc.text}

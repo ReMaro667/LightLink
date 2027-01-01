@@ -9,7 +9,7 @@ import threading
 import time
 import unittest
 import urllib.request
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -54,6 +54,72 @@ class PresetTransfer(unittest.TestCase):
         self.assertEqual(self.file.read_bytes(),b"keep")
         with self.assertRaises(ValueError):
             export_preset(self.file.with_suffix(".bin"),self.preset,self.password)
+
+
+class PhoneKey(unittest.TestCase):
+    def setUp(self):
+        self.store=Mock()
+        self.store.load.return_value=None
+        self.host=SecureHost(ipaddress.ip_address("127.0.0.1"),0,Projects(),store=self.store,defer_listen=True)
+        self.addCleanup(self.host.projects.close)
+        self.addCleanup(self.host.server_close)
+        self.setup={"origin":"https://test.example.org","secret":"K"*43}
+        start=patch("relay_client.Relay.start")
+        start.start()
+        self.addCleanup(start.stop)
+
+    def test_expired_cancelled_and_replaced(self):
+        host=self.host
+        first=host.invite(self.setup)
+        old=host.relay
+        fresh=host.invite(self.setup)
+        self.assertNotEqual(first.code,fresh.code)
+        with self.assertRaises(Problem):
+            host.claim(old,first)
+        with self.assertRaises(Problem):
+            host.claim(host.relay,first)
+        fresh.expires=0
+        with self.assertRaises(Problem):
+            host.claim(host.relay,fresh)
+        host.cancel_invite(fresh)
+        self.assertIsNone(host.relay)
+        self.assertIsNone(host.token)
+        self.store.save.assert_not_called()
+
+    def test_single_use_and_pairing_race(self):
+        host=self.host
+        key=host.invite(self.setup)
+        relay=host.relay
+        self.assertNotIn(self.setup["secret"],key.code)
+        with self.assertRaises(Problem):
+            host.dispatch("/pair","Bearer "+host.code,{},relay=relay)
+        with self.assertRaises(Problem):
+            host.dispatch("/status","Bearer "+key.code,{},relay=relay)
+        self.store.save.side_effect=OSError()
+        with self.assertRaises(Problem):
+            host.claim(relay,key)
+        self.assertIsNone(host.token)
+        self.store.save.side_effect=None
+        result=host.claim(relay,key)
+        self.assertEqual(result["token"],host.token)
+        self.assertNotIn(self.setup["secret"],json.dumps(result))
+        self.assertNotEqual(key.keys["request"],result["remote"]["request"])
+        with self.assertRaises(Problem):
+            host.claim(relay,key)
+        with self.assertRaises(Problem):
+            host.dispatch("/pair","Bearer "+host.code,{})
+        sync=host.invite(self.setup)
+        self.assertTrue(sync.sync)
+        self.assertNotIn(host.token,sync.code)
+        self.assertNotIn("token",host.claim(relay,sync))
+        self.assertEqual(host.token,result["token"])
+        host.renew()
+        key=host.invite(self.setup)
+        relay=host.relay
+        host.dispatch("/pair","Bearer "+host.code,{})
+        with self.assertRaises(Problem):
+            host.claim(relay,key)
+        self.assertIsNone(host.relay)
 
 
 class Frames(unittest.TestCase):

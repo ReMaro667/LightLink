@@ -82,6 +82,11 @@ class Dashboard:
                 for row in self.host.projects.describe():
                     if row["id"] in enabled:
                         self.host.projects.set_writable(row["id"], True)
+            downloads = saved.get("downloadEnabled", [])
+            if isinstance(downloads,list):
+                for row in self.host.projects.describe():
+                    if row["id"] in downloads:
+                        self.host.projects.set_downloads(row["id"],True)
         count = len(self.host.projects.describe())
         if count:
             log.info("已载入 %d 个共享项目",count)
@@ -91,6 +96,7 @@ class Dashboard:
     def save(self):
         projects = self.host.projects.describe(local=True)
         enabled = [p["id"] for p in projects if p["visible"] and p["writable"]]
+        downloads = [p["id"] for p in projects if p["visible"] and p["downloads"]]
         # Keep the legacy keys Codex-only, including when both tools share a folder.
         opened = [{"path":p["path"], "visible":p["visible"]} for p in projects if p["engine"]=="opencode"]
         opened.extend({"path":p,"visible":v} for p,v in self.missing_open.items())
@@ -100,7 +106,8 @@ class Dashboard:
         content = json.dumps({"shared": [p["path"] for p in projects if p["visible"]],
                               "hidden": [p["path"] for p in projects if not p["visible"]],
                               "order": [p["path"] for p in projects],
-                              "recent": self.recent, "opencode": opened, "writeEnabled": enabled}, ensure_ascii=False, indent=2)
+                              "recent": self.recent, "opencode": opened, "writeEnabled": enabled,
+                              "downloadEnabled": downloads}, ensure_ascii=False, indent=2)
         tmp = None
         try:
             self.history.parent.mkdir(parents=True, exist_ok=True)
@@ -157,6 +164,11 @@ class Dashboard:
             self.recent = [p for p in self.recent if p != path]
         self.save()
         log.info("已移除不可用项目的记录")
+
+    def set_downloads(self, key, enabled):
+        self.host.projects.set_downloads(key,enabled)
+        self.save()
+        log.info("已%s项目文件下载", "开启" if enabled else "关闭")
 
     def set_writable(self, key, enabled):
         self.host.projects.set_writable(key, enabled)

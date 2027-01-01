@@ -28,6 +28,7 @@ from sync_probe import Server
 from link_error import Problem
 from approvals import Gate, codex_decision
 from activity import TurnActivity
+from attachments import Images, Uploads, linked_files, prepare, project_files
 from phone_questions import Question, replies
 
 log = logging.getLogger("lightlink")
@@ -72,7 +73,7 @@ def public_message(role, text, turn_id, phase=None):
     return row
 
 
-def public_history(thread, card=None):
+def public_history(thread, card=None, images=None):
     """Only send chat text, grouping metadata and counts, never raw App Server events."""
     rows = []
     for turn in reversed(thread["turns"]):
@@ -92,10 +93,14 @@ def public_history(thread, card=None):
             answers = replies(item)
             if answers:
                 text = "\n".join(f"{title}\n{answer}" for title,answer in answers)
-            if not text.strip():
+            photos = images.describe(item.get("content", [])) if images and kind=="userMessage" else []
+            if not text.strip() and not photos:
                 continue
             role = "me" if kind == "userMessage" else "codex"
-            rows.append(public_message(role, text, turn.get("id"), item.get("phase")))
+            row = public_message(role, text or "图片", turn.get("id"), item.get("phase"))
+            if photos:
+                row["attachments"] = photos
+            rows.append(row)
         if len(rows) > last:
             activity.attach(rows, last)
         if len(rows) == 100:
@@ -162,6 +167,7 @@ class Bridge:
         self.errors = {}
         self.owns_reader = reader is None
         self.reader = reader or Reader()
+        self.images = Images()
 
     def close(self):
         self.gate.cancel()
@@ -204,7 +210,7 @@ class Bridge:
             thread = self.history(tid)
             if card and (not thread["turns"] or thread["turns"][-1]["id"]!=card.turn):
                 card = None
-            items = public_history(thread,card)
+            items = public_history(thread,card,self.images)
         if card:
             result["question"] = card.public()
         return dict(result,messages=items)
@@ -239,7 +245,7 @@ class Bridge:
             raise Problem(409,"未确认回答送达，请核对会话。不会自动重发")
         return {"ok":True}
 
-    def start(self, tid, prompt, *, followup=None):
+    def start(self, tid, prompt, *, followup=None, files=()):
         if not isinstance(prompt, str) or not prompt.strip() or (followup is None and len(prompt)>8000):
             raise Problem(400, "请输入 1 到 8000 字")
         gate = self.gate
@@ -247,7 +253,7 @@ class Bridge:
         if followup and (not thread["turns"] or thread["turns"][-1]["id"]!=followup.turn
                          or followup.gate is not gate or not followup.valid()):
             raise Problem(409,"原提问已失效，请刷新会话")
-        history = public_history(thread) if thread else []
+        history = public_history(thread,images=self.images) if thread else []
         with self.lock:
             if self.busy:
                 raise Problem(409, "上一条请求仍在执行，请稍后再试")
@@ -285,13 +291,16 @@ class Bridge:
                         raise Problem(409,"Codex 未启用项目沙箱和手动审批，本次未发送")
                 if gate.cancelled:
                     raise Problem(409,"项目授权已失效")
-                turn = writer.call("turn/start", threadId=tid,
-                                   input=[dict(type="text", text=prompt)])["turn"]
+                prompt, pictures = prepare(self.root,gate,prompt,files)
+                inputs = [dict(type="text", text=prompt)] + [dict(type="image",url=p["url"]) for p in pictures]
+                turn = writer.call("turn/start", threadId=tid, input=inputs)["turn"]
                 self.errors.pop(tid, None)
                 self.busy = tid
                 self.writer = writer
                 self.questions = {k:q for k,q in self.questions.items() if q.tid!=tid and q.valid()}
                 self.preview = TurnPreview(tid, turn["id"], history, prompt)
+                if pictures:
+                    self.preview.base[-1]["attachments"] = self.images.describe(pictures)
                 changes = {}
                 def handle(event):
                     if event["method"]=="item/tool/requestUserInput":
@@ -480,6 +489,7 @@ class Projects:
             key = hmac.digest(self.seed, identity, "sha256").hex()[:20]
             self.items[key] = bridge or Bridge(root, self.reader)
             self.items[key].gate = Gate(writable)
+            self.items[key].downloads = False
             self.names[key] = label
             self.active[key] = 0
             if not visible:
@@ -489,9 +499,15 @@ class Projects:
     def describe(self, *, local=False):
         with self.lock:
             return [{"id": k, "name": self.names[k], "engine": getattr(b, "engine", "codex"),
-                     "writable":b.gate.writable, "approvalThread":b.gate.view(),
+                     "writable":b.gate.writable, "downloads":b.downloads, "approvalThread":b.gate.view(),
                      **({"path":str(b.root), "visible":k not in self.hidden} if local else {}),
                      "busy": bool(b.busy)} for k, b in self.items.items() if local or k not in self.hidden]
+
+    def set_downloads(self, key, enabled):
+        with self.lock:
+            if key not in self.items or key in self.hidden:
+                raise Problem(403,"请先共享此项目")
+            self.items[key].downloads = enabled
 
     def set_writable(self, key, enabled):
         with self.lock:
@@ -508,6 +524,7 @@ class Projects:
     def revoke(self):
         with self.lock:
             for project in self.items.values():
+                project.downloads = False
                 project.gate.cancel()
                 project.gate = Gate()
 
@@ -519,6 +536,7 @@ class Projects:
                 self.hidden.discard(key)
             else:
                 self.hidden.add(key)
+                self.items[key].downloads = False
                 self.items[key].gate.cancel()
                 self.items[key].gate = Gate()
 
@@ -609,6 +627,7 @@ class Receipts:
     def __init__(self):
         self.lock = threading.Lock()
         self.entries = {}
+        self.uploads = Uploads()
 
     @staticmethod
     def validate(request_id):
@@ -631,7 +650,7 @@ class Receipts:
         request_id = data["requestId"]
         self.validate(request_id)
         tid, text = data.get("id"), data.get("text")
-        signature = hashlib.sha256(json.dumps([tid, text], ensure_ascii=False).encode()).digest()
+        signature = hashlib.sha256(json.dumps([tid, text, data.get("uploads")], ensure_ascii=False).encode()).digest()
         with self.lock:
             saved = self.entries.get(request_id)
             if saved:
@@ -649,7 +668,13 @@ class Receipts:
         # Other API calls (including heartbeat) must not wait for Codex to start.
         receipt = {"state":"unknown"}
         try:
-            result = project.start(tid, text)
+            if "uploads" in data:
+                files = self.uploads.take(project,data["uploads"])
+                if isinstance(text,str) and not text.strip():
+                    text = "请查看附件"
+                result = project.start(tid,text,files=files)
+            else:
+                result = project.start(tid, text)
             receipt = {"state":"sent", "id":result["id"]}
             return result
         except Problem:
@@ -752,13 +777,85 @@ class SecureHost(ThreadingHTTPServer):
 
     def configure(self, config):
         with self.guard:
+            if not self.record and config is None:
+                self.stop_relay()
+                return
             if not self.record or not self.store:
-                raise Problem(409, "请先在局域网扫码配对")
+                raise Problem(409, "请先生成手机配对密钥")
             updated = dict(self.record, remote=config)
             self.store.save(updated)
             self.record = updated
             self.stop_relay()
             self.start_relay()
+
+    def invite(self, setup):
+        from relay_client import Invitation, Relay, configuration
+        with self.guard:
+            if not self.store:
+                raise Problem(409,"当前服务无法保存配对")
+            current = self.relay
+            if not self.token:
+                config = configuration(**setup)
+                invitation = Invitation(config["phone"])
+                self.stop_relay()
+                self.relay = Relay(self,config)
+                self.relay.invitation = invitation
+                self.relay.start()
+            else:
+                if (not current or current.phone["origin"]!=setup["origin"] or current.secret!=setup["secret"]):
+                    config = configuration(**setup)
+                    updated = dict(self.record,remote=config)
+                    self.store.save(updated)
+                    self.record = updated
+                    self.stop_relay()
+                    self.start_relay()
+                invitation = Invitation(self.relay.phone,self.token,self.cert.fingerprint(hashes.SHA256()).hex())
+                self.relay.invitation = invitation
+            timer = threading.Timer(300,self.cancel_invite,args=(invitation,))
+            timer.daemon = True
+            timer.start()
+            return invitation
+
+    def cancel_invite(self, invitation):
+        with self.guard:
+            if self.relay and self.relay.invitation is invitation:
+                self.relay.invitation = None
+                if not self.token:
+                    self.stop_relay()
+
+    def claim(self, relay, invitation):
+        # Called only after authenticating a bootstrap frame, never by the LAN API.
+        with self.guard:
+            if (not relay or relay is not self.relay or relay.invitation is not invitation
+                    or time.monotonic()>=invitation.expires or invitation.sync!=bool(self.token)):
+                raise Problem(401,"配对密钥已失效，请在电脑端重新生成")
+            result = dict(address=self.server_address[0],port=self.server_port,
+                          pin=self.cert.fingerprint(hashes.SHA256()).hex(),remote=relay.phone)
+            if not self.token:
+                self._pair(dict(secret=relay.secret,phone=relay.phone))
+                result["token"] = self.token
+            relay.invitation = None
+            self.via_remote = True
+            self.last_seen = time.monotonic()
+            log.info("手机已通过密钥连接远程中转")
+            return result
+
+    def _pair(self, remote=None):
+        token = secrets.token_urlsafe(32)
+        rows = self.projects.describe()
+        default = rows[0]["id"] if len(rows)==1 else None
+        if self.store:
+            record = dict(self.identity,port=self.server_port,address=self.server_address[0],
+                          token=token,default=default,seed=self.projects.seed.hex())
+            if remote:
+                record["remote"] = remote
+            try:
+                self.store.save(record)
+            except OSError as exc:
+                raise Problem(503, "配对未保存，请检查电脑端 data 目录写入权限") from exc
+            self.record = record
+        self.default,self.token = default,token
+        self.last_seen = time.monotonic()
 
     def start_relay(self):
         if self.record and self.record.get("remote") and not self.relay:
@@ -814,20 +911,8 @@ class SecureHost(ThreadingHTTPServer):
                 if (self.token or time.monotonic() > self.expiry
                         or not hmac.compare_digest(auth, "Bearer "+self.code)):
                     raise Problem(401, "二维码已过期或已使用，请在电脑端刷新配对码")
-                token = secrets.token_urlsafe(32)
-                # Old clients can only address a single fixed project. Never reassign it.
-                rows = self.projects.describe()
-                self.default = rows[0]["id"] if len(rows) == 1 else None
-                if self.store:
-                    record = dict(self.identity, port=self.server_port, address=self.server_address[0],
-                                  token=token, default=self.default, seed=self.projects.seed.hex())
-                    try:
-                        self.store.save(record)
-                    except OSError as exc:
-                        raise Problem(503, "配对未保存，请检查电脑端 data 目录写入权限") from exc
-                    self.record = record
-                self.token = token
-                self.last_seen = time.monotonic()
+                self._pair()
+                self.stop_relay()
                 return {"token": self.token}
             if not self.token or not hmac.compare_digest(auth, "Bearer "+self.token):
                 raise Problem(401, "请重新配对")
@@ -853,7 +938,7 @@ class SecureHost(ThreadingHTTPServer):
                     return project.gate.decide(data.get("id"),data.get("approvalId"),data.get("decision"))
         if route == "/status":
             projects = self.projects.describe()
-            result = {"device": self.device, "projects": projects, "syncVersion": 1}
+            result = {"device": self.device, "projects": projects, "syncVersion": 1, "fileVersion":1}
             if relay is None:
                 result["remote"] = settings
             else:
@@ -865,9 +950,23 @@ class SecureHost(ThreadingHTTPServer):
             result = self.projects.inbox(data.get("projectIds"))
             self.validate_read(receipts)
             return snapshot(result, data.get("version"))
-        if route not in ("/list","/read","/send","/answer"):
+        if route not in ("/list","/read","/send","/answer","/upload","/files","/download"):
             raise Problem(404, "无效请求")
         with self.projects.access(key) as project:
+            if route in ("/upload","/files","/download"):
+                self.validate_read(receipts,key)
+                if route=="/upload":
+                    return receipts.uploads.append(project,data)
+                if route=="/download" and "image" in data:
+                    result = project.images.download(data,project.read)
+                else:
+                    if not project.downloads:
+                        raise Problem(403,"请先在电脑端开启项目文件下载")
+                    result = project_files(project.root,data,route=="/files")
+                    if not project.downloads:
+                        raise Problem(403,"项目文件下载已关闭")
+                self.validate_read(receipts,key)
+                return result
             if route == "/answer":
                 self.validate_read(receipts,key)
                 return project.answer(data)
@@ -879,15 +978,21 @@ class SecureHost(ThreadingHTTPServer):
             if route == "/read":
                 result = project.read(data.get("id"))
                 self.validate_read(receipts,key)
+                if project.downloads:
+                    rows = []
+                    for row in result["messages"]:
+                        links = list(linked_files(project.root,row["text"]))
+                        rows.append(dict(row,attachments=row.get("attachments",[])+links) if links else row)
+                    result = dict(result,messages=rows)
                 pending = project.gate.view(data.get("id"))
                 if pending:
                     result = dict(result, approval=pending)
                 return chat_snapshot(result, data)
             if data.get("writable", False) is not project.gate.writable:
                 raise Problem(409, "项目权限已变化，请刷新或更新手机端后再发送")
-            if project.gate.writable:
+            if project.gate.writable or "uploads" in data:
                 if not data.get("requestId"):
-                    raise Problem(400, "读写模式需要消息编号")
+                    raise Problem(400, "发送需要消息编号")
                 self.validate_read(receipts, key)
             if "requestId" in data:
                 return receipts.send(key, project, data)

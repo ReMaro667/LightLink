@@ -1,6 +1,7 @@
 """LightLink desktop client. All Tk operations stay on the main thread."""
 import ctypes
 import errno
+import ipaddress
 import logging
 import queue
 import socket
@@ -180,7 +181,7 @@ class Window:
             tab.config(anchor="w",font=self.font(15,True),pady=u(11),compound="left",text="  "+title)
             tab.pack(fill="x",padx=u(14),pady=u(4))
             self.tabs.append(tab)
-        self.text(sidebar,"按项目授权    ·    v0.16",12,MUTED).pack(side="bottom",anchor="w",padx=u(23),pady=u(21))
+        self.text(sidebar,"按项目授权    ·    v0.18",12,MUTED).pack(side="bottom",anchor="w",padx=u(23),pady=u(21))
         self.body=tk.Frame(root,bg=WHITE)
         self.body.pack(fill="both",expand=True)
         footer = tk.Frame(self.body,bg=WHITE)
@@ -301,7 +302,7 @@ class Window:
         instructions=tk.Frame(self.pair,bg=WHITE)
         instructions.pack(side="left",fill="x",expand=True)
         self.text(instructions,"用轻连扫码连接",16,bold=True).pack(anchor="w")
-        self.text(instructions,"首次配对需连接同一局域网。",13,MUTED).pack(anchor="w",pady=(u(7),u(3)))
+        self.text(instructions,"外网配对请到「远程连接」生成密钥。",13,MUTED).pack(anchor="w",pady=(u(7),u(3)))
         self.text(instructions,"配对码仅限使用一次，请勿分享。",13,MUTED).pack(anchor="w")
         self.renew=self.button(instructions,"刷新配对码",self.renew_code)
         self.renew.pack(anchor="w",pady=(u(12),0))
@@ -462,11 +463,18 @@ class Window:
                     find_codex()
                 except RuntimeError:
                     log.info("未找到 Codex，仍可使用 OpenCode 项目")
-                ip=self.ip or lan_ip()
-                if not ip or not any(ip in network for network in PRIVATE):
-                    raise ValueError("没有找到局域网地址，请连接家庭或办公网络后重试")
+                try:
+                    ip=self.ip or lan_ip()
+                except OSError:
+                    ip=None
+                if not ip and not self.ip:
+                    # Reserve the port without exposing a listener on a public interface.
+                    ip=ipaddress.ip_address("127.0.0.1")
+                    log.info("未检测到局域网地址，仍可使用远程密钥配对")
+                elif not any(ip in network for network in PRIVATE):
+                    raise ValueError("请指定有效的局域网地址")
                 host=SecureHost(ip,0,Projects(),store=Pairing(dashboard.project_file().with_name("pairing.bin")),
-                                defer_listen=self.check_on_start)
+                                defer_listen=self.check_on_start or (not self.ip and ip.is_loopback))
                 try:
                     self.ready.put(Dashboard(host, initial=self.initial))
                 except Exception:
@@ -478,7 +486,7 @@ class Window:
         threading.Thread(target=worker,daemon=True).start()
 
     def check_address(self, force=False):
-        if self.ip is not None or not self.check_on_start:
+        if self.ip is not None or (not self.check_on_start and not self.network_lost):
             return True
         now = time.monotonic()
         if self.finding_ip or (not force and now < self.next_address_check):
@@ -528,7 +536,11 @@ class Window:
         log.info("局域网地址已更新 · %s → %s",original,ip)
         if host.token and not host.relay and original != str(ip):
             log.warning("配对仍保留。如果手机仍使用原地址且未启用远程连接，可能需要重新扫码")
-        self.check_firewall()
+        if self.check_on_start:
+            self.check_firewall()
+        else:
+            host.server_activate()
+            self.listen()
 
     def listen(self):
         if self.listening or not self.check_address(force=True):
@@ -647,6 +659,9 @@ class Window:
                     host=item.host
                     host.start_relay()
                     self.add_button.config(state="normal")
+                    if not self.ip and host.server_address[0]=="127.0.0.1":
+                        self.network_lost=True
+                        self.endpoint.config(text="局域网暂不可用  ·  可使用远程连接")
                     if self.check_on_start:
                         self.firewall_link.pack(side="left",padx=self.u(7))
                         self.check_firewall()
@@ -674,8 +689,8 @@ class Window:
         self.remote_button.config(text="远程连接 · "+(relay.status if relay else "未启用"))
         self.remote.refresh()
         if self.network_lost and not state["paired"]:
-            self.badge.config(text="正在重新连接局域网",fg=MUTED)
-            self.desc.config(text="电脑地址已变化，连接恢复后自动更新配对码")
+            self.badge.config(text="等待配对",fg=MUTED)
+            self.desc.config(text="局域网暂不可用，可在「远程连接」中生成配对密钥")
             self.connection.config(text="显示配对码",state="disabled")
             return
         if not self.listening and not state["paired"]:
@@ -698,6 +713,7 @@ class Window:
             self.expand_code((self.expanded or self.reopen_code) and bool(self.matrix))
             self.reopen_code = False
         if state["paired"]:
+            self.connection.config(state="normal")
             age=state["age"]
             elapsed="等待重连" if age is None else "刚刚" if age<5 else f"{age} 秒前" if age<60 else f"{age//60} 分钟前"
             note={"online":"已通过远程连接" if state["remote"] else "已通过局域网连接","background":"返回前台自动检查连接",
@@ -712,7 +728,7 @@ class Window:
             action="解除配对"
         elif self.matrix:
             left=state["remaining"]
-            detail=f"用手机扫码连接  ·  配对码有效期 {left//60:02d}:{left%60:02d}"
+            detail=f"远程连接可用密钥配对  ·  局域网扫码 {left//60:02d}:{left%60:02d}"
             action="收起配对码" if self.expanded else "显示配对码"
         else:
             title="配对码已过期"
@@ -751,6 +767,8 @@ class Window:
                     popup=tk.Menu(line,tearoff=False,font=self.font(14))
                     popup.add_command(label="设为只读" if item["writable"] else "开启读写与手机审批…",
                                       command=lambda:self.change_access(item), state="normal" if shown else "disabled")
+                    popup.add_command(label="关闭项目文件下载" if item["downloads"] else "开启项目文件下载…",
+                                      command=lambda:self.change_downloads(item), state="normal" if shown else "disabled")
                     popup.add_separator()
                     popup.add_command(label="移除项目…",command=lambda:self.remove(key,name))
                     try:
@@ -788,6 +806,8 @@ class Window:
             meta.pack(fill="x",expand=True,side="left")
             if item:
                 name += "  ·  读写" if item["writable"] else "  ·  只读"
+                if item["downloads"]:
+                    name += "  ·  可下载"
                 if item.get("approvalThread"):
                     name += "  ·  等待手机审批"
                 elif active:
@@ -852,13 +872,25 @@ class Window:
         except (OSError,Problem) as exc:
             self.alert(exc.text if isinstance(exc,Problem) else "无法访问项目文件夹，请重新选择。")
 
+    def change_downloads(self,item):
+        enabled = not item["downloads"]
+        if enabled and not messagebox.askyesno("开启项目文件下载",item["name"]+"\n"+item["path"]+
+                "\n\n已配对的手机将能浏览和下载此目录及子目录中的普通文件，包括已有文件。"
+                "请先移出敏感资料。只读项目同样可下载。\n\n确认开启？",parent=self.root,default="no"):
+            return
+        try:
+            self.panel.set_downloads(item["id"], enabled)
+            self.update_panel()
+        except Problem as exc:
+            self.alert(exc.text)
+
     def change_access(self, item):
         enabled=not item["writable"]
         if enabled:
             scope=("OpenCode 写入文件和执行命令前会请求手机确认。" if item["engine"]=="opencode" else
                    "Codex 可以在项目内直接改文件，未受信任的命令由手机审批。")
             if not messagebox.askyesno("开启项目读写",item["name"]+"\n"+item["path"]+"\n\n"+scope+
-                    "\n批准的命令可能影响项目外的文件。请只为可信项目开启。\n\n确认开启？",parent=self.root,default="no"):
+                    "\n手机发送的普通附件会直接保存在项目的新文件夹中。批准的命令可能影响项目外的文件。请只为可信项目开启。\n\n确认开启？",parent=self.root,default="no"):
                 return
         try:
             self.panel.set_writable(item["id"],enabled)
@@ -878,7 +910,7 @@ class Window:
     def renew_code(self):
         paired=self.panel.state()["paired"]
         if paired and not messagebox.askyesno(
-                "解除配对","解除后，手机需要重新扫码才能访问共享项目。",parent=self.root):
+                "解除配对","解除后，手机需要重新配对才能访问共享项目。",parent=self.root):
             return
         if self.panel.state()["paired"]!=paired:
             self.update_panel()

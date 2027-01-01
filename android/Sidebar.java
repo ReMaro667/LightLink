@@ -287,8 +287,8 @@ final class Sidebar extends FrameLayout {
             host.addView(row);
         }
         LinearLayout actions=a.row(true);
-        LinearLayout scan=actionRow(v->a.requestScan());
-        scan.addView(icon("scan",18,a.ACCENT,null,null),dp(23),dp(24));space(scan,6);
+        LinearLayout scan=actionRow(v->a.pairByKey());
+        scan.addView(icon("plus",18,a.ACCENT,null,null),dp(23),dp(24));space(scan,6);
         scan.addView(a.single("添加电脑",14,a.ACCENT,true),a.flex());
         actions.addView(scan,a.flex());
         TextView retry=a.button("检查连接",false,v->{a.ping();a.loadInbox();});

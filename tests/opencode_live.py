@@ -24,6 +24,8 @@ class Model(BaseHTTPRequestHandler):
 
     def do_POST(self):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if hasattr(self.server,"image_requests"):
+            self.server.image_requests.append(data["messages"])
         text = json.dumps(data["messages"], ensure_ascii=False)
         label = next((x for x in ("fifth","fourth","third","second","first") if "test-"+x in text), "fixture")
         reply = "OK-"+label
@@ -85,7 +87,8 @@ def check(base, model):
     config={"enabled_providers":["fixture"], "model":"fixture/test", "small_model":"fixture/test",
             "provider":{"fixture":{"npm":"@ai-sdk/openai-compatible","name":"Local fixture",
                 "options":{"baseURL":f"http://127.0.0.1:{model.server_port}/v1","apiKey":"unused"},
-                "models":{"test":{"name":"Test","limit":{"context":8000,"output":512}}}}}}
+                "models":{"test":{"name":"Test","attachment":True,"modalities":{"input":["text","image"],"output":["text"]},
+                                  "limit":{"context":8000,"output":512}}}}}}
     os.environ["OPENCODE_CONFIG_CONTENT"]=json.dumps(config)
     os.environ["LIGHTLINK_OPENCODE"]=str(binary)
 
@@ -131,6 +134,8 @@ def check(base, model):
         assert [row["text"] for row in rows]==["test-third","OK-third","test-fourth","OK-fourth"]
         assert rows[0]["turnId"]==rows[1]["turnId"]!=rows[2]["turnId"]==rows[3]["turnId"]
         print("PASS LightLink -> CLI -> LightLink new session",flush=True)
+        from image_fixture import check_picture
+        check_picture(adapter,model)
 
         for writable,values in [(False,[1,[0,1],"Green"]),(True,[None,None,None])]:
             adapter.gate=Gate(writable, timeout=20)

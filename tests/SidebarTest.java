@@ -132,6 +132,59 @@ public class SidebarTest {
         }
         return null;
     }
+    @Test @Config(qualifiers="w320dp-h568dp-night-mdpi")
+    public void attachmentsStayWithDraftAndShowInHistory()throws Exception{
+        s.hide();settle();
+        a.attachments.supported=true;
+        a.projects.get("a").put("downloads",true);
+        a.attachments.menu();settle();
+        View menu=a.sheet.getWindow().getDecorView();
+        assertNotNull(findText(menu,"发送图片"));
+        assertNotNull(findText(menu,"需开启读写"));
+        assertNotNull(findText(menu,"浏览和下载项目文件"));
+        a.closeSheet();
+        String key=a.draftKey();
+        JSONObject file=new JSONObject().put("name","sample.txt").put("uri","content://test/sample");
+        a.drafts.attach(key,file);a.attachments.paint();settle();
+        assertNotNull(findText(a.composer,"sample.txt"));
+        DraftBook next=new DraftBook();next.restore(a.drafts.snapshot());
+        assertTrue(next.files("other").isEmpty());
+        assertEquals("sample.txt",next.files(key).get(0).getString("name"));
+        next.begin(key,"");next.delivered(key,key,"");assertTrue(next.files(key).isEmpty());
+        findText(a.composer,"×").performClick();settle();
+        assertTrue(a.drafts.files(key).isEmpty());
+        JSONObject picture=new JSONObject().put("name","test.png").put("image","ref");
+        JSONObject row=new JSONObject().put("role","me").put("text","图片").put("attachments",new JSONArray().put(picture));
+        JSONObject chat=new JSONObject().put("messages",new JSONArray().put(row));
+        a.showChat(chat);settle();
+        assertNotNull(findText(a.body,"预览"));assertNotNull(findText(a.body,"下载"));
+        row.remove("attachments");a.showChat(chat);settle();
+        assertNull(findText(a.body,"下载"));
+        a.attachments.pick(71);
+        android.content.Intent intent=shadowOf(a).getNextStartedActivityForResult().intent;
+        assertEquals(android.content.Intent.ACTION_OPEN_DOCUMENT,intent.getAction());
+        assertEquals("image/*",intent.getType());
+        a.attachments.saveAs(picture);
+        intent=shadowOf(a).getNextStartedActivityForResult().intent;
+        assertEquals(android.content.Intent.ACTION_CREATE_DOCUMENT,intent.getAction());
+        assertEquals("test.png",intent.getStringExtra(android.content.Intent.EXTRA_TITLE));
+    }
+    @Test @Config(qualifiers="w320dp-h568dp-night-mdpi")
+    public void addByKeyNeedsNoCamera()throws Exception{
+        s.expand(Sidebar.Fold.COMPUTERS);settle();
+        TextView add=findText(s,"添加电脑");
+        assertNotNull(add);
+        ((View)add.getParent()).performClick();settle();
+        assertNotNull(a.sheet);assertNull(a.camera);
+        View panel=a.sheet.getWindow().getDecorView();
+        assertNotNull(findText(panel,"输入配对密钥"));
+        assertNotNull(findText(panel,"粘贴"));
+        assertNotNull(findText(panel,"局域网扫码连接"));
+        findText(panel,"连接电脑").performClick();settle();
+        assertNotNull(findText(panel,"完整配对密钥"));
+        assertNotNull(a.link);assertNull(a.camera);
+        a.closeSheet();
+    }
     JSONObject phoneQuestion()throws Exception{
         JSONObject q=new JSONObject().put("title","你想先试哪一项？").put("options",new JSONArray()
             .put("随便聊聊").put("来一道逻辑推理题").put("测试代码编写能力").put("生成一张图片").put("测试联网搜索").put("给我一个随机惊喜"));

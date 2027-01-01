@@ -12,6 +12,15 @@ final class DraftBook {
     }
     private final Map<String,String> drafts=new LinkedHashMap<>();
     private final Map<String,Pending> pending=new LinkedHashMap<>();
+    private final Map<String,List<JSONObject>> files=new LinkedHashMap<>();
+
+    List<JSONObject> files(String key){return files.getOrDefault(key,Collections.emptyList());}
+    void attach(String key,JSONObject item){
+        files.computeIfAbsent(key,k->new ArrayList<>()).add(item);
+    }
+    void remove(String key,JSONObject item){
+        if(files.containsKey(key)&&files.get(key).remove(item)&&files.get(key).isEmpty())files.remove(key);
+    }
 
     String get(String key){return drafts.get(key);}
     Pending pending(String key){return pending.get(key);}
@@ -23,8 +32,9 @@ final class DraftBook {
         String prefix=id+"/";
         drafts.keySet().removeIf(key->key.startsWith(prefix));
         pending.keySet().removeIf(key->key.startsWith(prefix));
+        files.keySet().removeIf(key->key.startsWith(prefix));
     }
-    void clear(){drafts.clear();pending.clear();}
+    void clear(){drafts.clear();pending.clear();files.clear();}
     Pending begin(String key,String body){
         Pending p=new Pending(UUID.randomUUID().toString(),body.trim());
         pending.put(key,p);
@@ -34,6 +44,7 @@ final class DraftBook {
     void rejected(String key){pending.remove(key);}
     String delivered(String key,String nextKey,String current){
         Pending p=pending.remove(key);
+        files.remove(key);
         String keep=p!=null&&p.submitted.equals(current.trim())?"":current;
         drafts.remove(key);
         put(nextKey,keep);
@@ -45,11 +56,13 @@ final class DraftBook {
         JSONArray rows=new JSONArray();
         LinkedHashSet<String> all=new LinkedHashSet<>(drafts.keySet());
         all.addAll(pending.keySet());
+        all.addAll(files.keySet());
         ArrayList<String> keys=new ArrayList<>(all);
         Collections.reverse(keys);
         int size=0;
         for(String key:keys){
             JSONObject row=new JSONObject().put("key",key).put("body",drafts.getOrDefault(key,""));
+            if(files.containsKey(key))row.put("files",new JSONArray(files.get(key)));
             Pending p=pending.get(key);
             if(p!=null)row.put("requestId",p.id).put("sent",p.submitted);
             int n=row.toString().length();
@@ -65,6 +78,8 @@ final class DraftBook {
             JSONObject row=rows.getJSONObject(i);
             String key=row.getString("key");
             put(key,row.getString("body"));
+            JSONArray saved=row.optJSONArray("files");
+            if(saved!=null)for(int j=0;j<saved.length();j++)attach(key,saved.getJSONObject(j));
             if(row.has("requestId"))pending.put(key,new Pending(row.getString("requestId"),row.getString("sent")));
         }
     }

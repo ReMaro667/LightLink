@@ -9,6 +9,36 @@ import javax.net.ssl.*;
 import org.json.*;
 
 public class RemoteContract {
+    static void transfer(Link link,String key)throws Exception{
+        byte[] data=new byte[800123];
+        java.util.Arrays.fill(data,(byte)255);
+        String token=link.upload(key,"报告.dat",false,new ByteArrayInputStream(data),16*Link.MB,n->{});
+        byte[] png=java.util.Base64.getDecoder().decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+        String image=link.upload(key,"图.png",true,new ByteArrayInputStream(png),8*Link.MB,n->{});
+        JSONObject message=new JSONObject().put("projectId",key).put("writable",true)
+            .put("requestId",UUID.randomUUID().toString()).put("text","file fixture")
+            .put("uploads",new JSONArray().put(token).put(image));
+        String tid=link.post("send",message).getString("id");
+        check(tid.equals(link.post("send",message).getString("id")),"file replay");
+        JSONArray refs=link.post("read",new JSONObject().put("projectId",key).put("id",tid))
+            .getJSONArray("messages").getJSONObject(1).getJSONArray("attachments");
+        ByteArrayOutputStream preview=new ByteArrayOutputStream();
+        link.download(key,refs.getJSONObject(0),preview,8*Link.MB,n->{});
+        check(java.util.Arrays.equals(png,preview.toByteArray()),"picture download");
+        JSONObject listing=link.post("files",new JSONObject().put("projectId",key).put("offset",0).put("path",""));
+        JSONArray files=listing.getJSONArray("files");
+        String path=refs.getJSONObject(1).getString("path");
+        boolean found=false;
+        for(int i=0;i<files.length();i++){
+            String name=files.getJSONObject(i).getString("name");
+            if(path.equals(name+"/报告.dat"))found=true;
+        }
+        check(found,"uploaded file missing");
+        ByteArrayOutputStream out=new ByteArrayOutputStream();
+        link.download(key,new JSONObject().put("path",path),out,128*Link.MB,n->{});
+        check(java.util.Arrays.equals(out.toByteArray(),data),"download mismatch");
+        System.out.println("PASS chunked upload, list, download and replay over "+(link.away?"relay":"LAN"));
+    }
     static void check(boolean ok,String msg){
         if(!ok)throw new AssertionError(msg);
     }
@@ -29,10 +59,36 @@ public class RemoteContract {
             HttpsURLConnection.setDefaultSSLSocketFactory(ctx.getSocketFactory());
         }
 
+        if(fixture.has("invitation")){
+            ComputerBook before=ComputerBook.load(fixture.optString("saved",""),"old");
+            String code=fixture.getString("invitation");
+            if(fixture.has("saved")){
+                try{
+                    new Remote.PairKey(code,ComputerBook.empty());
+                    throw new AssertionError("sync key accepted on unrelated device");
+                }catch(IOException expected){}
+            }
+            Remote.PairKey invite=new Remote.PairKey(" "+code+"\n",before);
+            check(invite.channel.direct()==code.contains(":1.2.3.4:"),"relay pin missing");
+            Field address=Remote.class.getDeclaredField("origin");
+            address.setAccessible(true);
+            address.set(invite.channel,fixture.getString("worker"));
+            ComputerBook book=invite.connect(before);
+            check(!fixture.has("saved")||"old".equals(book.selected),"reset existing phone");
+            Link mobile=new Link(ComputerBook.load(book.snapshot(),"").active().saved);
+            check(mobile.away&&mobile.remote!=null&&!mobile.snapshot().contains(code),"remote not saved");
+            address.set(mobile.remote,fixture.getString("worker"));
+            JSONObject status=mobile.post("status",new JSONObject());
+            check(mobile.away&&status.getJSONArray("projects").length()==1,"first status tried LAN");
+            check(mobile.post("list",new JSONObject()).has("threads"),"remote-only list");
+            System.out.println("PASS "+(fixture.has("saved")?"paired phone remote sync":"first pairing and restart")+" without LAN or camera");
+            return;
+        }
         Link first=new Link(fixture.getString("saved"));
         JSONObject state=first.post("status",new JSONObject());
         String key=state.getJSONArray("projects").getJSONObject(0).getString("id");
         check(first.remote!=null&&!first.away,"LAN sync");
+        transfer(first,key);
         if(first.remote.direct()){
             JSONObject bad=new JSONObject(state.getJSONObject("remote").toString());
             String pin=bad.getString("pin");
@@ -59,6 +115,7 @@ public class RemoteContract {
         link.endpoint=old.substring(0,old.lastIndexOf(':'))+":0";
         JSONObject relayed=link.post("status",new JSONObject());
         check(link.away&&relayed.getJSONArray("projects").getJSONObject(0).getString("id").equals(key),"Auto fallback");
+        transfer(link,key);
         // Exercise fresh status objects during the 30 s remote-only interval.
         link.post("status",new JSONObject());
         link.post("status",new JSONObject().put("background",true));

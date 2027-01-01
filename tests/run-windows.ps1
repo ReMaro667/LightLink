@@ -13,7 +13,7 @@ try {
     $env:LIVE_CODEX="no"
     $python=Join-Path $PWD '.tools\winenv\Scripts\python.exe'
     if (!(Test-Path -LiteralPath $python)) {$python='python'}
-    Invoke-LightLinkTest $python -B -m unittest test_bridge test_sync test_remote test_firewall
+    Invoke-LightLinkTest $python -B -m unittest test_bridge test_sync test_remote test_firewall test_attachments
     if ($Window) {
         Invoke-LightLinkTest $python -B tests\windows_smoke.py
     }

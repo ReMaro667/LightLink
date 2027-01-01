@@ -22,6 +22,8 @@ class Fixture(BaseHTTPRequestHandler):
         if self.headers.get("Content-Encoding")=="gzip":
             payload=zlib.decompress(payload,31)
         body=json.loads(payload)
+        if hasattr(self.server,"image_requests"):
+            self.server.image_requests.append(body.get("input",[]))
         self.send_response(200)
         self.send_header("Content-Type","text/event-stream")
         self.end_headers()

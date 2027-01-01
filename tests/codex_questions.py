@@ -40,6 +40,10 @@ requires_openai_auth = false
     with patch.dict(os.environ,{"CODEX_HOME":str(home)}),closing(Bridge(root)) as b:
         for key in ("OPENAI_API_KEY","CODEX_API_KEY","OPENAI_BASE_URL"):
             os.environ.pop(key,None)
+        from image_fixture import check_picture
+        model.issue=model.question=False
+        check_picture(b,model)
+        model.question=True
         for live in (True,False):
             model.issue=True
             model.inputs=[]

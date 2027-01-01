@@ -9,6 +9,7 @@ final class ChatRows {
         final String key;
         final boolean me, header;
         final List<String> parts=new ArrayList<>();
+        final List<String> attachments=new ArrayList<>();
         final List<String> answer;
         int progress;
         String activity="";
@@ -33,6 +34,7 @@ final class ChatRows {
         boolean same(Row other){
             return key.equals(other.key)&&header==other.header&&me==other.me
                     &&progress==other.progress&&activity.equals(other.activity)&&parts.equals(other.parts)
+                    &&attachments.equals(other.attachments)
                     &&(!header||answer.equals(other.answer));
         }
     }
@@ -70,6 +72,11 @@ final class ChatRows {
                 if(row.header)headers.put(turn,row);
             }
             row.add(text,item.optString("phase",""));
+            JSONArray files=item.optJSONArray("attachments");
+            if(files!=null)for(int j=0;j<files.length();j++){
+                String file=files.getJSONObject(j).toString();
+                if(!row.attachments.contains(file))row.attachments.add(file);
+            }
             String activity=summary(item.optJSONObject("activity"));
             if(!activity.isEmpty()){
                 Row header=headers.get(turn);

@@ -53,6 +53,7 @@ public final class Main extends Activity {
     ExecutorService heartbeat=Executors.newSingleThreadExecutor();
     final Handler ui=new Handler(Looper.getMainLooper());
     final DraftBook drafts=new DraftBook();
+    final Attachments attachments=new Attachments(this);
     String resumeProject="",resumeThread="",resumeTitle="",resumeFilter="";
     TextView receiptNote,accessNote,review;
     JSONObject pendingReview;
@@ -205,6 +206,7 @@ public final class Main extends Activity {
             computers=ComputerBook.load(value,getPreferences(0).getString("pair",""));
             if(value.startsWith("LC1|")||getPreferences(0).contains("link"))persist(computers);
             if(b!=null&&computers.active()!=null&&computers.selected.equals(b.getString("pair",""))){
+                attachments.restore(b);
                 try{drafts.restore(b.getString("drafts","[]"));}catch(JSONException invalid){drafts.clear();}
                 initialFold=b.getString("sidebar","");
                 initialQuery=b.getString("search","");
@@ -264,6 +266,7 @@ public final class Main extends Activity {
             state.putString("search",sidebar.search.getText().toString());
         }
         state.putString("pair",computers.selected);
+        attachments.save(state);
         Bundle saved=new Bundle();
         for(Map.Entry<String,Bundle> item:positions.entrySet())saved.putBundle(item.getKey(),item.getValue());
         state.putBundle("positions",saved);
@@ -278,6 +281,8 @@ public final class Main extends Activity {
         projects.clear();invalidateIndex();project=tid=title=filter="";
         if(sidebar!=null)sidebar.clear();
         checking=fastSync=sending=awaitingReceipt=false;
+        attachments.supported=false;
+        attachments.restored=null;attachments.pickerKey="";attachments.saving=null;
         state=Connection.CHECKING;
         resumeProject=resumeThread=resumeTitle=resumeFilter="";
         draft=null;scroll=null;body=null;
@@ -307,14 +312,14 @@ public final class Main extends Activity {
         saveWarning=false;
         if(!persist(next)){
             if(screen.equals("pair")){
-                pop("新增配对未保存，请在这台电脑解除配对后重试");cancelScan();
+                pop("配对未保存，请检查手机存储。新配对需在电脑解除后重试");cancelScan();
             }
             return;
         }
         for(String id:old.entries.keySet())if(!next.entries.containsKey(id)){
             drafts.forget(id);positions.remove(id);
         }
-        if(switchPC){
+        if(switchPC||screen.equals("pair")){
             detach();
             try{activate();}catch(Exception failure){loadComputers(null);}
         }else{
@@ -326,6 +331,59 @@ public final class Main extends Activity {
             requestPermissions(new String[]{Manifest.permission.CAMERA},1);
         else scan();
     }
+    void pairByKey(){
+        if(sending||deciding){pop("正在发送，请稍候");return;}
+        LinearLayout box=sheet("输入配对密钥");
+        box.addView(label("在电脑「远程连接」中点「生成配对密钥」，将完整密钥粘贴到这里。手机可以直接使用移动网络。",15,GRAY,false));
+        gap(box,14);
+        EditText input=new EditText(this);
+        input.setHint("LLP1 或 LLP2 开头的配对密钥");
+        input.setSingleLine(true);input.setTextSize(15);input.setTextColor(INK);input.setHintTextColor(GRAY);
+        input.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        input.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        input.setSaveEnabled(false);
+        input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(768)});
+        LinearLayout field=row(true);
+        field.addView(input,new LinearLayout.LayoutParams(0,dp(54),1));
+        field.addView(button("粘贴",false,v->{
+            ClipboardManager clipboard=getSystemService(ClipboardManager.class);
+            ClipData clip=clipboard.getPrimaryClip();
+            CharSequence text=clip==null||clip.getItemCount()==0?null:clip.getItemAt(0).getText();
+            if(text==null){pop("剪贴板中没有配对密钥");return;}
+            input.setText(text);input.setSelection(input.length());
+        }));
+        box.addView(field);gap(box,8);
+        TextView hint=label("请勿输入中转主机密钥或换机码。",13,GRAY,false);
+        box.addView(hint);gap(box,16);
+        box.addView(button("连接电脑",true,v->{
+            Remote.PairKey invite;
+            try{invite=new Remote.PairKey(input.getText().toString(),computers);}
+            catch(Exception e){
+                hint.setTextColor(WARN);
+                hint.setText(e instanceof java.io.IOException&&e.getMessage()!=null?e.getMessage():"密钥格式无效，请复制完整密钥");
+                return;
+            }
+            ComputerBook book=computers;
+            input.setText("");closeSheet();rememberPosition();detach();
+            reset("pair");root.setGravity(Gravity.CENTER);
+            root.addView(label("正在通过中转验证电脑…",18,ACCENT,true));
+            int g=generation;
+            net.execute(()->{
+                try{
+                    ComputerBook next=invite.connect(book);
+                    ui.post(()->{if(g==generation)change(next);});
+                }catch(Exception e){
+                    ui.post(()->{if(g==generation){
+                        pop(e instanceof Link.Rejected?e.getMessage():"连接失败，请检查网络、两端时间和密钥有效期，确认电脑中转已就绪");
+                        cancelScan();
+                    }});
+                }
+            });
+        }));
+        gap(box,10);
+        box.addView(button("局域网扫码连接",false,v->{closeSheet();requestScan();}));
+    }
     void cancelScan(){
         try{activate();}catch(Exception failure){loadComputers(null);}
     }
@@ -336,8 +394,9 @@ public final class Main extends Activity {
         root.addView(icon,dp(76),dp(76));gap(root,22);
         root.addView(label("轻连",36,INK,true));gap(root,8);
         root.addView(label("在手机上继续电脑里的编程对话",18,GRAY,false));gap(root,36);
-        root.addView(label("1   电脑运行 LightLink.exe，添加项目\n2   首次配对时连接同一局域网\n3   扫描电脑管理页上的二维码",16,INK,false));gap(root,28);
-        root.addView(button("扫码连接电脑",true,v->requestScan()));
+        root.addView(label("电脑端添加项目后，在「远程连接」生成配对密钥。手机无需和电脑连接同一网络。",16,INK,false));gap(root,28);
+        root.addView(button("输入配对密钥",true,v->pairByKey()));gap(root,10);
+        root.addView(button("局域网扫码连接",false,v->requestScan()));
     }
     public void onRequestPermissionsResult(int code,String[] permissions,int[] grants){
         if(code==1 && grants.length>0 && grants[0]==PackageManager.PERMISSION_GRANTED)scan();
@@ -469,8 +528,8 @@ public final class Main extends Activity {
             return route+" · "+link.latency+" ms";
         }
         if(state==Connection.OFFLINE)return "电脑连接已断开，正在自动重连";
-        if(state==Connection.EXPIRED)return "配对失效，请在电脑上解除配对后重新扫码";
-        if(state==Connection.UPDATE)return "请更新电脑端，再扫描新的配对码";
+        if(state==Connection.EXPIRED)return "配对失效，请在电脑上解除配对后重新连接";
+        if(state==Connection.UPDATE)return "请更新电脑端后重新连接";
         return "正在连接 "+machine+"…";
     }
     void editComputer(String id){
@@ -589,6 +648,7 @@ public final class Main extends Activity {
     }
     protected void onActivityResult(int code,int result,android.content.Intent data){
         super.onActivityResult(code,result,data);
+        attachments.result(code,result,data);
         if(code!=42)return;
         EditText target=dictationTarget;dictationTarget=null;
         if(target==null||questionCard==null||target!=questionCard.custom||result!=RESULT_OK||data==null)return;
@@ -669,7 +729,7 @@ public final class Main extends Activity {
             boolean uncertain=drafts.pending(draftKey())!=null&&!sending;
             receiptNote.setVisibility(uncertain&&known?View.VISIBLE:View.GONE);
             if(uncertain)receiptNote.setText(awaitingReceipt?"正在核对发送结果，消息不会自动重发":"未能确认送达，请先检查会话，避免重复发送");
-            enable(send,online()&&known&&questionCard==null&&!deciding&&!sending&&!busy&&!awaitingReceipt&&(tid.isEmpty()||loaded));
+            enable(send,online()&&known&&questionCard==null&&!deciding&&!sending&&!attachments.reading&&!busy&&!awaitingReceipt&&(tid.isEmpty()||loaded));
         }else{
             body.removeAllViews();gap(body,45);
             String text=!online()?connectionDetails():projects.isEmpty()?"请在电脑上启用共享项目":
@@ -713,6 +773,7 @@ public final class Main extends Activity {
                     boolean restore=!resumeFilter.isEmpty();
                     if(state==Connection.OFFLINE)pop("电脑已重新连接");
                     state=Connection.ONLINE;machine=computers.active().title();fastSync=data.optInt("syncVersion")>=1;
+                    attachments.supported=data.optInt("fileVersion")>=1;
                     boolean changed=!projects.keySet().equals(next.keySet());
                     projects.clear();projects.putAll(next);
                     if(changed){
@@ -826,8 +887,9 @@ public final class Main extends Activity {
         awaitingReceipt=drafts.pending(draftKey())!=null;
         receiptNote=label("",13,WARN,false);
         receiptNote.setPadding(0,dp(5),0,dp(6));root.addView(receiptNote);
-        LinearLayout compose=row(true);composer=compose;
-        compose.addView(action("plus","选择项目新建",v->sidebar.show(Sidebar.Fold.CREATE)),dp(44),dp(44));
+        composer=row(false);attachments.create(composer);
+        LinearLayout compose=row(true);
+        compose.addView(action("plus","添加附件或浏览项目文件",v->attachments.menu()),dp(44),dp(44));
         compose.addView(new Space(this),dp(8),1);
         LinearLayout field=row(true);box(field,dark?0xff1d1d20:BG,24);
         ((GradientDrawable)field.getBackground()).setStroke(Math.max(1,dp(1)),LINE);
@@ -839,7 +901,7 @@ public final class Main extends Activity {
         field.addView(draft,flex());
         send=new Glyph(this,"send",19,ON,36,"发送",v->send());box(send,PRIMARY,19);
         field.addView(send,dp(36),dp(36));
-        compose.addView(field,flex());root.addView(compose);
+        compose.addView(field,flex());composer.addView(compose);root.addView(composer);
         accessNote=label("",12,GRAY,false);accessNote.setGravity(Gravity.CENTER);gap(root,5);root.addView(accessNote);
         if(id.isEmpty()){
             TextView intro=label("在"+projectName()+"中开始",19,INK,true);intro.setGravity(Gravity.CENTER);
@@ -998,6 +1060,9 @@ public final class Main extends Activity {
             }
             renderParts(cell,line,line.progress,line.parts.size());
         }
+        for(String raw:line.attachments){
+            try{attachments.card(cell,new JSONObject(raw));}catch(JSONException ignored){}
+        }
         gap(cell,16);return cell;
     }
     void updateJump(){
@@ -1076,7 +1141,10 @@ public final class Main extends Activity {
     }
     void send(){
         String content=draft.getText().toString().trim();
-        if(content.isEmpty()||questionCard!=null||deciding||sending||busy||awaitingReceipt||!online()||!projects.containsKey(project))return;
+        List<JSONObject> files=new ArrayList<>(drafts.files(draftKey()));
+        if((content.isEmpty()&&files.isEmpty())||attachments.reading||questionCard!=null||deciding||sending||busy||awaitingReceipt||!online()||!projects.containsKey(project))return;
+        if(!files.isEmpty()&&!attachments.supported){pop("请更新电脑端至 0.17");return;}
+        for(JSONObject file:files)if(!file.optBoolean("photo")&&!writable()){pop("请在电脑端为上传文件开启项目读写");return;}
         if(content.codePointCount(0,content.length())>8000){pop("单条消息最多 8000 字，请分段发送");return;}
         if(drafts.pending(draftKey())!=null){
             String key=draftKey();int g=generation;
@@ -1093,19 +1161,27 @@ public final class Main extends Activity {
         sending=true;paintStatus();draft.setEnabled(false);info.setText("正在发送…");
         String id=tid,key=project;int g=generation;Link server=link;boolean write=writable();
         net.execute(()->{
+            boolean submitted=false;
             try{
                 JSONObject data=new JSONObject().put("text",content).put("projectId",key).put("requestId",attempt.id).put("writable",write);
                 if(!id.isEmpty())data.put("id",id);
+                if(!files.isEmpty())data.put("uploads",attachments.upload(server,key,g,files));
+                if(g!=generation||server!=link)return;
+                submitted=true;
                 String next=server.post("send",data).getString("id");
                 ui.post(()->{if(g==generation){
                     delivered(next,false);
                 }});
-            }catch(Exception e){ui.post(()->{if(g==generation){
+            }catch(Exception e){
+              boolean uploadFailed=!submitted;
+              ui.post(()->{if(g==generation){
                 sending=false;draft.setEnabled(true);
-                boolean rejected=e instanceof Link.Rejected&&((Link.Rejected)e).status<500;
+                boolean rejected=uploadFailed||e instanceof Link.Rejected&&((Link.Rejected)e).status<500;
                 if(rejected)drafts.rejected(draftKey());
                 awaitingReceipt=!rejected&&fastSync;
-                String msg=rejected?error(e):"未收到回执，已保留草稿";
+                String msg=uploadFailed&&!(e instanceof Link.Rejected)?
+                    ("图片单张最多 8 MB，附件合计最多 16 MB".equals(e.getMessage())?e.getMessage():"上传未完成，已保留草稿。请检查连接或重新选择附件"):
+                    rejected?error(e):"未收到回执，已保留草稿";
                 info.setText(msg);pop(msg);paintStatus();ping();
                 if(!tid.isEmpty())ui.postDelayed(refresh,6000);
             }});}
@@ -1119,6 +1195,7 @@ public final class Main extends Activity {
         draft.setText(keep);draft.setSelection(draft.length());draft.setEnabled(true);
         if(tid.isEmpty()){title="新对话";body.removeAllViews();}
         tid=next;rememberThread();version="";info.setText("已发送，等待回复…");
+        attachments.paint();
         if(recovered)pop("已确认电脑收到消息");
         paintStatus();refresh();sidebar.refresh(true);
     }
@@ -1148,5 +1225,5 @@ public final class Main extends Activity {
         }
         super.onPause();
     }
-    protected void onDestroy(){closeSheet();generation++;link=null;ui.removeCallbacksAndMessages(null);net.shutdownNow();heartbeat.shutdownNow();super.onDestroy();}
+    protected void onDestroy(){closeSheet();generation++;link=null;ui.removeCallbacksAndMessages(null);net.shutdownNow();heartbeat.shutdownNow();attachments.io.shutdownNow();super.onDestroy();}
 }

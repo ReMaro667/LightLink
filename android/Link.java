@@ -12,6 +12,8 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Base64;
+import java.util.function.IntConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.concurrent.CancellationException;
 
@@ -30,13 +32,18 @@ final class Link {
         String[] saved=payload.split("\n",2);
         if(saved.length==2){
             settings=saved[1];
-            remote=new Remote(new JSONObject(settings));
+            JSONObject config=new JSONObject(settings);
+            remote=new Remote(config);
+            if(config.optBoolean("remoteFirst")){
+                away=true;
+                probeAt=System.nanoTime()+30000000000L;
+            }
         }
         String[] fields=saved[0].split("\\|");
         if (fields.length!=5 || !fields[0].equals("LC1") || !fields[1].matches("[0-9.]+")
                 || !fields[2].matches("[0-9]{1,5}") || !fields[3].matches("[a-f0-9]{64}")
                 || !fields[4].matches("[a-zA-Z0-9_-]{32,64}")
-                || !InetAddress.getByName(fields[1]).isSiteLocalAddress()) {
+                || !(away&&fields[1].equals("127.0.0.1"))&&!InetAddress.getByName(fields[1]).isSiteLocalAddress()) {
             throw new IOException("请扫描电脑端显示的轻连二维码");
         }
         endpoint="https://"+fields[1]+":"+fields[2];
@@ -82,7 +89,7 @@ final class Link {
         // heartbeats that skip the periodic LAN probe.
         data.put("directRelay",true);
         long start=System.nanoTime();
-        if(!away || active==null || start>=probeAt){
+        if((!away || active==null || start>=probeAt)&&!endpoint.startsWith("https://127.0.0.1:")){
             JSONObject status=null;
             try{
                 status=local(method,data);
@@ -155,6 +162,56 @@ final class Link {
                 return result;
             }
         } finally {conn.disconnect();}
+    }
+    // URL-safe encoding avoids Android JSONObject escaping slash-heavy binary data.
+    static final int MB=1024*1024;
+    String upload(String project,String name,boolean image,InputStream in,int limit,IntConsumer progress)throws Exception{
+        byte[] buf=new byte[45*1024];
+        int total=0;
+        String token=null;
+        for(;;){
+            int used=0;
+            while(used<buf.length){
+                int n=in.read(buf,used,buf.length-used);
+                if(n<0)break;
+                if(n==0)throw new IOException("读取附件失败");
+                used+=n;
+            }
+            if(total+used>limit||image&&total+used>8*MB)
+                throw new IOException("图片单张最多 8 MB，附件合计最多 16 MB");
+            progress.accept(total+used);
+            JSONObject request=new JSONObject().put("projectId",project).put("offset",total)
+                    .put("done",used<buf.length).put("bytes",Base64.getUrlEncoder().encodeToString(
+                            used==buf.length?buf:java.util.Arrays.copyOf(buf,used)));
+            if(token==null)request.put("name",name).put("image",image);
+            else request.put("upload",token);
+            JSONObject result=post("upload",request);
+            total+=used;
+            if(result.getInt("offset")!=total)throw new IOException("上传进度不符");
+            token=result.getString("upload");
+            if(used<buf.length)return token;
+        }
+    }
+    void download(String project,JSONObject file,OutputStream out,int limit,IntConsumer progress)throws Exception{
+        JSONObject request=new JSONObject().put("projectId",project);
+        if(file.has("image"))request.put("image",file.getString("image")).put("id",file.optString("id"));
+        else request.put("path",file.getString("path"));
+        int offset=0,size=-1;
+        String version="";
+        do{
+            progress.accept(offset);
+            JSONObject part=post("download",request.put("offset",offset).put("version",version));
+            if(offset==0){
+                size=part.getInt("size");
+                version=part.getString("version");
+                if(size<0||size>limit)throw new IOException("文件过大");
+            }
+            byte[] bytes=Base64.getDecoder().decode(part.getString("bytes"));
+            if(size!=part.getInt("size")||!version.equals(part.getString("version"))
+                    ||offset+bytes.length>size||bytes.length==0&&offset<size)throw new IOException("文件已变化，请重新下载");
+            out.write(bytes);
+            offset+=bytes.length;
+        }while(offset<size);
     }
     static final class Transcript {
         String prefix="";

@@ -16,6 +16,7 @@ from urllib.parse import urlencode
 from link_error import Problem
 from approvals import Gate, in_project
 from activity import TurnActivity
+from attachments import Images, prepare
 from phone_questions import OpenCodeQuestion
 
 log = logging.getLogger("lightlink")
@@ -134,7 +135,7 @@ class LocalServer:
             raise Problem(502, "无法连接本机 OpenCode，请检查安装与配置") from exc
 
 
-def transcript(messages, root=""):
+def transcript(messages, root="", images=None):
     """Group visible text and completed tool counts by the parent user message."""
     rows = []
     activity, last = {}, {}
@@ -152,8 +153,11 @@ def transcript(messages, root=""):
                     activity[turn].opencode(part, root)
         texts = [p["text"] for p in message["parts"] if p.get("type")=="text" and
                  not p.get("synthetic") and not p.get("ignored") and p.get("text","").strip()]
-        if texts:
-            row = {"role":"me" if role=="user" else "opencode", "text":"\n\n".join(texts)}
+        photos = images.describe(message["parts"]) if images else []
+        if texts or photos:
+            row = {"role":"me" if role=="user" else "opencode", "text":"\n\n".join(texts) or "图片"}
+            if photos:
+                row["attachments"] = photos
             if turn:
                 row["turnId"] = turn
             if role == "assistant":
@@ -179,6 +183,7 @@ class OpenCode:
         self.errors = {}
         self.gate = Gate()
         self.question = None
+        self.images = Images()
 
     def close(self):
         # The project registry owns the shared process.
@@ -220,7 +225,7 @@ class OpenCode:
         error = self.errors.get(tid, "")
         if not busy and messages and messages[-1]["info"].get("error"):
             error = "OpenCode 回复失败，请检查电脑端的模型和登录状态"
-        result = {"messages":transcript(messages, self.root), "busy":busy, "error":error}
+        result = {"messages":transcript(messages, self.root, self.images), "busy":busy, "error":error}
         with self.lock:
             card = self.question
             if card and card.tid == tid == self.busy and card.valid() and card.gate is self.gate:
@@ -248,7 +253,7 @@ class OpenCode:
         if not restricted or (writable and asks!={"edit","bash"}):
             raise Problem(409, "无法确认 OpenCode 的工具权限，请检查电脑端配置")
 
-    def start(self, tid, prompt):
+    def start(self, tid, prompt, *, files=()):
         if not isinstance(prompt,str) or not 0<len(prompt.strip())<=8000:
             raise Problem(400, "请输入 1 到 8000 字")
         if not self.lock.acquire(blocking=False):
@@ -280,6 +285,9 @@ class OpenCode:
                 if not self.matches(session):
                     raise Problem(502, "OpenCode 创建的会话目录不符")
                 tid = session["id"]
+            if files:
+                text, pictures = prepare(self.root,gate,prompt,files)
+                payload["parts"] = [dict(type="text",text=text), *pictures]
             self.errors.pop(tid, None)
             self.busy = tid
             try:
