@@ -45,5 +45,31 @@ public final class OpenCodeContract {
         }
         check(client.post("list",scope).getJSONArray("threads").length()==rows.length()+1);
         System.out.println("PASS Android Link -> HTTPS -> OpenCode: history, resume, new, duplicate receipt");
+        JSONObject send=new JSONObject().put("projectId",key).put("requestId",UUID.randomUUID().toString())
+                .put("text","fixture-question");
+        String id=client.post("send",send).getString("id");
+        JSONObject read=new JSONObject().put("projectId",key).put("id",id);
+        long limit=System.currentTimeMillis()+30000;
+        boolean submitted=false;
+        while(true){
+            JSONObject result=client.post("read",read);
+            check(result.optString("error").isEmpty());
+            if(!result.optBoolean("busy")){
+                check(submitted&&!result.has("question"));break;
+            }
+            if(!submitted&&result.has("question")){
+                JSONObject card=result.getJSONObject("question");
+                check(id.equals(card.getString("threadId")));
+                check(card.getJSONArray("questions").getJSONObject(1).getBoolean("multiple"));
+                JSONObject answer=new JSONObject().put("projectId",key).put("id",id)
+                        .put("questionId",card.getString("id")).put("answers",new JSONArray()
+                        .put(0).put(new JSONArray().put(0).put(1)).put(JSONObject.NULL));
+                check(client.post("answer",answer).getBoolean("ok"));
+                submitted=true;
+            }
+            check(System.currentTimeMillis()<limit);
+            Thread.sleep(350);
+        }
+        System.out.println("PASS Android Link -> HTTPS -> OpenCode: single, multiple, skip");
     }
 }

@@ -154,6 +154,78 @@ class SyncTests(unittest.TestCase):
             self.post("read",projectId=key,id="ses_ok")
         self.assertIn(self.keys[0],[p["id"] for p in self.post("status")["projects"]])
 
+    def test_opencode_question_scope_and_replay(self):
+        key=self.projects.add(self.root/"0",engine="opencode")
+        project=self.projects.items[key]
+        project.busy=tid="ses_test"
+        option=dict(label="A",description="first")
+        q=dict(question="Choose",options=[option,dict(label="B")],custom=False)
+        pending=dict(id="que_1",sessionID=tid,questions=[q,dict(q,multiple=True,custom=True)])
+        active=[dict(pending,sessionID="ses_other")]
+        project.api=Mock(side_effect=lambda route,*a,**kw: active if route=="/question" else True)
+        poll=lambda: project._poll_question(tid,project.gate,threading.Event())
+        self.assertFalse(poll())
+        active.append(pending)
+        self.assertTrue(poll())
+        card=project.question.public()
+        self.assertTrue(poll())
+        self.assertEqual(card,project.question.public())
+        send=dict(projectId=key,id=tid,questionId=card["id"],answers=[1,[0,"other"]])
+        for invalid in (dict(id="ses_other"),dict(questionId="invalid"),dict(answers=["text",0]),
+                        dict(answers=[0,[0,0]]),dict(answers=[[0,1],0]),dict(answers=[True,1])):
+            with self.assertRaises(Problem):
+                self.post("answer",**dict(send,**invalid))
+        self.assertTrue(self.post("answer",**send)["ok"])
+        project.api.assert_called_with("/question/que_1/reply",dict(answers=[["B"],["A","other"]]),timeout=5)
+        with self.assertRaises(Problem):
+            self.post("answer",**send)
+        poll()
+        send["questionId"]=project.question.key
+        active.pop()
+        with self.assertRaises(Problem):
+            self.post("answer",**send)
+        active.append(pending)
+        poll()
+        project.question.end=0
+        poll()
+        project.api.assert_called_with("/question/que_1/reject",{},timeout=5)
+        poll()
+        send["questionId"]=project.question.key
+        self.projects.set_visible(key,False)
+        self.projects.set_visible(key,True)
+        with self.assertRaises(Problem):
+            self.post("answer",**send)
+
+    def test_opencode_sync_failure_releases_project_without_replay(self):
+        key=self.projects.add(self.root/"0",engine="opencode")
+        project=self.projects.items[key]
+        project.busy=tid="ses_test"
+        stopped=threading.Event()
+        project.api=Mock(side_effect=Problem(502,"timeout"))
+        project._watch(tid,project.gate,stopped)
+        self.assertTrue(stopped.is_set())
+        self.assertIsNone(project.busy)
+        self.assertIn("停止未确认",project.errors[tid])
+        self.assertEqual([c.args[0] for c in project.api.call_args_list],["/question","/session/ses_test/abort"])
+
+    def test_opencode_activity(self):
+        from opencode_bridge import transcript
+        def tool(key,name,**state):
+            return dict(type="tool",tool=name,id=key,state={"status":"completed","output":"secret",**state})
+        user=dict(info=dict(role="user",id="turn"),parts=[dict(type="text",text="hi")])
+        run=tool("p1","bash",input=dict(command="secret"))
+        step=dict(info=dict(role="assistant",parentID="turn"),parts=[
+            run,run,tool("p2","edit",input=dict(filePath="a.txt")),tool("p3","write",input=dict(filePath="A.txt")),
+            tool("p4","apply_patch",metadata=dict(files=[dict(filePath=r"C:\work\a.txt"),dict(relativePath="b.txt")])),
+            tool("p5","powershell"),tool("p6","bash",status="error"),tool("p7","bash",status="running"),
+            tool("p8","question"),tool("p9","write",status="error",input=dict(filePath="c.txt"))])
+        final=dict(info=dict(role="assistant",parentID="turn"),parts=[dict(type="text",text="OK")])
+        self.assertEqual(transcript([user,step],r"C:\work")[0]["activity"],dict(files=2,commands=2))
+        rows=transcript([user,step,final,dict(user,info=dict(role="user",id="next"))],r"C:\work")
+        self.assertEqual([r.get("activity") for r in rows],[None,dict(files=2,commands=2),None])
+        self.assertNotIn("secret",str(rows))
+        self.assertNotIn(".txt",str(rows))
+
     def test_opencode_read_race_and_preflight(self):
         key=self.projects.add(self.root/"1",engine="opencode")
         adapter=self.projects.items[key]

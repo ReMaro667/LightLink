@@ -140,6 +140,31 @@ public class SidebarTest {
             .put("questions",new JSONArray().put(q).put(q2));
         return new JSONObject().put("messages",new JSONArray()).put("busy",true).put("question",request);
     }
+    @Test @Config(qualifiers="w320dp-h568dp-night-mdpi")
+    public void openCodeMultipleChoicesStaySelected()throws Exception{
+        s.hide();settle();
+        a.projects.get("a").put("engine","opencode");
+        JSONObject result=phoneQuestion();
+        JSONArray qs=result.getJSONObject("question").getJSONArray("questions");
+        qs.getJSONObject(0).put("multiple",true).put("descriptions",new JSONArray().put("无需准备"));
+        qs.getJSONObject(1).put("custom",false).put("options",new JSONArray().put("短").put("长"));
+        a.showChat(result);settle();
+        QuestionCard card=a.questionCard;
+        assertNotNull(findText(card,"可多选"));assertNotNull(findText(card,"无需准备"));
+        card.rows.get(0).performClick();card.rows.get(2).performClick();
+        card.custom.setText("还有一项");card.fold(true);card.fold(false);settle();
+        assertTrue(card.rows.get(0).isSelected());assertTrue(card.rows.get(2).isSelected());
+        JSONArray answer=(JSONArray)card.answers[0];
+        assertEquals(3,answer.length());assertEquals(0,answer.getInt(0));assertEquals(2,answer.getInt(1));
+        assertEquals("还有一项",answer.getString(2));
+        card.submit.performClick();settle();assertNull(card.custom);
+        findText(card,"上一题").performClick();settle();
+        assertEquals("还有一项",card.custom.getText().toString());
+        card.rows.get(2).performClick();assertFalse(card.rows.get(2).isSelected());
+        findText(card,"跳过").performClick();settle();
+        findText(card,"上一题").performClick();settle();
+        assertNull(card.answers[0]);assertFalse(card.submit.isEnabled());assertFalse(card.rows.get(0).isSelected());
+    }
     @Test public void phoneQuestionReplacesComposerWithoutTouchingDraft()throws Exception{
         s.hide();settle();
         JSONObject result=phoneQuestion();

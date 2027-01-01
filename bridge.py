@@ -5,7 +5,6 @@ import hmac
 import ipaddress
 import json
 import logging
-import ntpath
 import os
 import queue
 import secrets
@@ -28,6 +27,7 @@ from reportlab.graphics.barcode.qr import QrCodeWidget
 from sync_probe import Server
 from link_error import Problem
 from approvals import Gate, codex_decision
+from activity import TurnActivity
 from phone_questions import Question, replies
 
 log = logging.getLogger("lightlink")
@@ -70,32 +70,6 @@ def public_message(role, text, turn_id, phase=None):
     if role == "codex" and phase in ("commentary", "partial_answer", "final_answer"):
         row["phase"] = phase
     return row
-
-
-class TurnActivity:
-    """Count completed work locally. Keep paths, commands and outputs off the wire."""
-    def __init__(self):
-        self.files = set()
-        self.commands = set()
-
-    def record(self, item):
-        status = item.get("status")
-        if item.get("type") == "commandExecution":
-            key = item.get("id")
-            # A non-zero exit code still means the command ran. Approval alone does not.
-            ran = status == "completed" or (status == "failed" and type(item.get("exitCode")) is int)
-            if ran and isinstance(key, str) and key:
-                self.commands.add(key)
-        elif item.get("type") == "fileChange" and status == "completed":
-            for change in item.get("changes") or []:
-                path = change.get("path") if isinstance(change, dict) else None
-                if isinstance(path, str) and path:
-                    self.files.add(ntpath.normcase(ntpath.normpath(path)))
-
-    def attach(self, rows, index):
-        # Only the last message in a turn changes, so prefix deltas still work.
-        if self.files or self.commands:
-            rows[index] = dict(rows[index], activity=dict(files=len(self.files), commands=len(self.commands)))
 
 
 def public_history(thread, card=None):
@@ -895,8 +869,6 @@ class SecureHost(ThreadingHTTPServer):
             raise Problem(404, "无效请求")
         with self.projects.access(key) as project:
             if route == "/answer":
-                if not isinstance(project,Bridge):
-                    raise Problem(400,"此项目不支持 Codex 提问")
                 self.validate_read(receipts,key)
                 return project.answer(data)
             if route == "/list":

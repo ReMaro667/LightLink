@@ -15,11 +15,14 @@ from urllib.parse import urlencode
 
 from link_error import Problem
 from approvals import Gate, in_project
+from activity import TurnActivity
+from phone_questions import OpenCodeQuestion
 
 log = logging.getLogger("lightlink")
 SESSION = re.compile(r"ses_[A-Za-z0-9_-]{1,128}")
 READ_ONLY = {"*": "deny", "read": {"*": "allow", "*.env": "deny", "*.env.*": "deny"},
-             "glob": "allow", "grep": "allow", "list": "allow", "external_directory": "deny"}
+             "glob": "allow", "grep": "allow", "list": "allow", "external_directory": "deny",
+             "question": "allow"}
 
 
 def find_opencode():
@@ -81,7 +84,8 @@ class LocalServer:
             except (ValueError, TypeError, AttributeError):
                 raise Problem(503, "请检查电脑的 OPENCODE_CONFIG_CONTENT 配置")
             env.update(OPENCODE_SERVER_USERNAME="opencode", OPENCODE_SERVER_PASSWORD=password,
-                       OPENCODE_CONFIG_CONTENT=json.dumps(config), OPENCODE_DISABLE_AUTOUPDATE="true")
+                       OPENCODE_CONFIG_CONTENT=json.dumps(config), OPENCODE_DISABLE_AUTOUPDATE="true",
+                       OPENCODE_ENABLE_QUESTION_TOOL="true")
             self.process = subprocess.Popen(
                 [str(binary), "serve", "--pure", "--hostname", "127.0.0.1", "--port", str(port)],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -130,15 +134,22 @@ class LocalServer:
             raise Problem(502, "无法连接本机 OpenCode，请检查安装与配置") from exc
 
 
-def transcript(messages):
-    """Only visible text belongs on the phone. Assistant steps share the user's message ID."""
+def transcript(messages, root=""):
+    """Group visible text and completed tool counts by the parent user message."""
     rows = []
+    activity, last = {}, {}
     for message in messages:
         info = message["info"]
         role = info.get("role")
         if role not in ("user","assistant") or info.get("summary") is True:
             continue
         turn = info.get("id") if role == "user" else info.get("parentID")
+        if role == "assistant" and turn:
+            for part in message["parts"]:
+                if part.get("type") == "tool" and not part.get("ignored"):
+                    if turn not in activity:
+                        activity[turn] = TurnActivity()
+                    activity[turn].opencode(part, root)
         texts = [p["text"] for p in message["parts"] if p.get("type")=="text" and
                  not p.get("synthetic") and not p.get("ignored") and p.get("text","").strip()]
         if texts:
@@ -151,6 +162,10 @@ def transcript(messages):
                 elif info.get("finish") == "tool-calls":
                     row["phase"] = "commentary"
             rows.append(row)
+            last[turn] = len(rows)-1
+    for turn, counts in activity.items():
+        if turn in last:
+            counts.attach(rows, last[turn])
     return rows[-100:]
 
 
@@ -163,6 +178,7 @@ class OpenCode:
         self.busy = None
         self.errors = {}
         self.gate = Gate()
+        self.question = None
 
     def close(self):
         # The project registry owns the shared process.
@@ -199,12 +215,17 @@ class OpenCode:
     def read(self, tid):
         self.check(tid)
         # Capture busy first. A reply can complete while the message snapshot is in flight.
-        busy = self.active(self.api("/session/status"), tid)
+        busy = self.busy == tid or self.active(self.api("/session/status"), tid)
         messages = self.api("/session/"+tid+"/message", limit=100)
         error = self.errors.get(tid, "")
         if not busy and messages and messages[-1]["info"].get("error"):
             error = "OpenCode 回复失败，请检查电脑端的模型和登录状态"
-        return {"messages":transcript(messages), "busy":busy, "error":error}
+        result = {"messages":transcript(messages, self.root), "busy":busy, "error":error}
+        with self.lock:
+            card = self.question
+            if card and card.tid == tid == self.busy and card.valid() and card.gate is self.gate:
+                result["question"] = card.public()
+        return result
 
     def verify_agent(self, writable):
         agents = self.api("/agent")
@@ -222,7 +243,7 @@ class OpenCode:
                 asks.clear()
             elif writable and name in ("edit","bash") and action=="ask" and rule.get("pattern")=="*":
                 asks.add(name)
-            elif action!="deny" and name not in ("read","glob","grep","list","external_directory"):
+            elif action!="deny" and name not in ("read","glob","grep","list","external_directory","question"):
                 restricted = False
         if not restricted or (writable and asks!={"edit","bash"}):
             raise Problem(409, "无法确认 OpenCode 的工具权限，请检查电脑端配置")
@@ -270,6 +291,49 @@ class OpenCode:
         finally:
             self.lock.release()
 
+    def _questions(self, tid):
+        return [q for q in self.api("/question",timeout=5) if q.get("sessionID")==tid]
+
+    def _poll_question(self, tid, gate, stopped):
+        # Only the private server handling this phone turn owns these requests.
+        previous = self.question
+        # Requests are resolved by this adapter. Recheck the original request on
+        # submission or expiry instead of polling it twice a second while idle.
+        if previous and previous.valid():
+            return True
+        pending = self._questions(tid)
+        with self.lock:
+            if stopped.is_set() or self.busy!=tid or self.question is not previous:
+                return True
+            if previous and previous.request in pending:
+                self.question = None
+                self.api(previous.route+"/reject",{},timeout=5)
+                return True
+            self.question = None
+            if pending:
+                self.question = OpenCodeQuestion(pending[0],gate)
+                return True
+            return False
+
+    def answer(self, data):
+        with self.lock:
+            card = self.question
+            if (not card or card.key!=data.get("questionId") or card.tid!=data.get("id")
+                    or self.busy!=card.tid or card.gate is not self.gate or not card.valid()):
+                raise Problem(409,"提问已失效或已回答，请刷新会话")
+            values = card.decode(data.get("answers"))
+            if card.request not in self._questions(card.tid) or not card.valid():
+                self.question = None
+                raise Problem(409,"OpenCode 提问已变化，请刷新会话")
+            self.question = None
+            if any(values):
+                ok = self.api(card.route+"/reply",{"answers":values},timeout=5)
+            else:
+                ok = self.api(card.route+"/reject",{},timeout=5)
+            if ok is not True:
+                raise Problem(409,"未确认回答送达，请刷新会话")
+        return {"ok":True}
+
     def _permission(self, tid, request, gate):
         kind = request.get("permission")
         metadata = request.get("metadata") or {}
@@ -289,6 +353,11 @@ class OpenCode:
         # Permission requests belong to the OpenCode server, not its entire session database.
         while not stopped.wait(.45):
             try:
+                if gate.cancelled:
+                    self.api("/session/"+tid+"/abort",{},timeout=5)
+                    return
+                if self._poll_question(tid,gate,stopped) or not gate.writable:
+                    continue
                 requests = self.api("/permission",timeout=5)
                 for request in requests:
                     if stopped.is_set() or request.get("sessionID")!=tid:
@@ -301,27 +370,40 @@ class OpenCode:
                         return
                     answer = "once" if approved and not gate.cancelled else "reject"
                     self.api("/permission/"+key+"/reply",{"reply":answer},timeout=5)
-            except (Problem, TypeError, ValueError, KeyError):
+            except (Problem, TypeError, ValueError, KeyError, AttributeError):
                 if not stopped.is_set():
-                    self.errors[tid] = "OpenCode 审批失败，已请求停止本轮"
+                    self.errors[tid] = "OpenCode 提问或审批同步失败，已请求停止本轮"
                     try:
                         self.api("/session/"+tid+"/abort",{},timeout=5)
                     except Problem:
-                        pass
+                        # Do not let a stalled service hold the project for the
+                        # full 30-minute message timeout. Never resend the prompt.
+                        with self.lock:
+                            if not stopped.is_set():
+                                stopped.set()
+                                self.question = None
+                                gate.dismiss()
+                                self.busy = None
+                                self.errors[tid] = "OpenCode 未响应，停止未确认，请先核对会话再重试"
                 return
 
     def _finish(self, tid, payload, gate):
         stopped = threading.Event()
+        error = ""
         try:
-            if gate.writable:
-                threading.Thread(target=self._watch,args=(tid,gate,stopped),daemon=True).start()
+            threading.Thread(target=self._watch,args=(tid,gate,stopped),daemon=True).start()
             result = self.api("/session/"+tid+"/message", payload, timeout=1800)
             if result["info"].get("error"):
-                self.errors[tid] = "OpenCode 回复失败，请检查电脑端的模型和登录状态"
+                error = "OpenCode 回复失败，请检查电脑端的模型和登录状态"
         except Exception as exc:
-            self.errors[tid] = "OpenCode 回复中断，请先核对会话再重试"
+            error = "OpenCode 回复中断，请先核对会话再重试"
             log.warning("OpenCode 回复中断 · %s", type(exc).__name__)
         finally:
-            stopped.set()
-            gate.dismiss()
-            self.busy = None
+            with self.lock:
+                if not stopped.is_set():
+                    stopped.set()
+                    if error:
+                        self.errors.setdefault(tid,error)
+                    gate.dismiss()
+                    self.question = None
+                    self.busy = None

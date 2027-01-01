@@ -1,10 +1,72 @@
-"""Questions are issued only by the writer for a phone-started Codex turn."""
+"""Question cards for phone-started Codex and OpenCode turns."""
 import json
+import re
 import secrets
 import threading
 import time
 
 from link_error import Problem
+
+
+class OpenCodeQuestion:
+    """Map phone indices to the exact labels of one pending OpenCode request."""
+    def __init__(self, request, gate):
+        self.request = request
+        self.tid = request["sessionID"]
+        self.gate = gate
+        self.key = secrets.token_urlsafe(24)
+        self.end = time.monotonic()+600
+        if not re.fullmatch(r"que_[A-Za-z0-9_-]{1,128}", request["id"]):
+            raise ValueError()
+        self.route = "/question/"+request["id"]
+        questions = request["questions"]
+        if not isinstance(questions,list) or not 1<=len(questions)<=10:
+            raise ValueError()
+        self.rows = []
+        for q in questions:
+            if not isinstance(q,dict) or not isinstance(q.get("options"),list) or len(q["options"])>20:
+                raise ValueError()
+            labels = [o["label"] for o in q["options"]]
+            details = [o.get("description","") for o in q["options"]]
+            if (not all(isinstance(s,str) and s.strip() for s in [q["question"],*labels])
+                    or len(set(labels))!=len(labels) or not all(isinstance(s,str) for s in details)):
+                raise ValueError()
+            self.rows.append(dict(title=q["question"],options=labels,descriptions=details,
+                                  custom=q.get("custom",True) is True,multiple=q.get("multiple") is True))
+        if len(json.dumps(self.rows,ensure_ascii=False).encode())>32000:
+            raise ValueError()
+
+    def valid(self):
+        return not self.gate.cancelled and time.monotonic()<self.end
+
+    def public(self):
+        return dict(id=self.key, threadId=self.tid, questions=self.rows)
+
+    def decode(self, answers):
+        if not isinstance(answers,list) or len(answers)!=len(self.rows):
+            raise Problem(400,"请逐题回答或跳过")
+        result = []
+        for row, answer in zip(self.rows, answers):
+            values = []
+            result.append(values)
+            if answer is None:
+                continue
+            choices = answer if row["multiple"] and isinstance(answer,list) else [answer]
+            if not 1<=len(choices)<=len(row["options"])+1:
+                raise Problem(400,"选项无效")
+            custom = row["custom"]
+            for choice in choices:
+                if type(choice) is int and 0<=choice<len(row["options"]):
+                    label = row["options"][choice]
+                elif custom and isinstance(choice,str) and 0<len(choice.strip())<=2000 and "\0" not in choice:
+                    label = choice.strip()
+                    custom = False
+                else:
+                    raise Problem(400,"选项无效或回复超过 2000 字")
+                if label in values:
+                    raise Problem(400,"请勿重复选择相同答案")
+                values.append(label)
+        return result
 
 
 def replies(item):

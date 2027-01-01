@@ -13,6 +13,8 @@ final class QuestionCard extends LinearLayout {
     final JSONObject request;
     final JSONArray questions;
     final Object[] answers;
+    final List<Set<Integer>> selected=new ArrayList<>();
+    final String[] notes;
     final List<LinearLayout> rows=new ArrayList<>();
     int page;
     boolean collapsed;
@@ -21,6 +23,8 @@ final class QuestionCard extends LinearLayout {
     QuestionCard(Main a,JSONObject request){
         super(a);app=a;this.request=request;questions=request.optJSONArray("questions");
         answers=new Object[questions.length()];
+        notes=new String[answers.length];
+        for(int i=0;i<answers.length;i++)selected.add(new LinkedHashSet<>());
         setOrientation(VERTICAL);
         setPadding(d(9),d(2),d(9),d(6));
         app.box(this,app.BG,22);
@@ -43,6 +47,12 @@ final class QuestionCard extends LinearLayout {
         app.hideInput();
         render();
     }
+    void updateMultiple(){
+        JSONArray choices=new JSONArray(selected.get(page));
+        if(!TextUtils.isEmpty(notes[page]))choices.put(notes[page]);
+        answers[page]=choices.length()==0?null:choices;
+        paint();
+    }
     void render(){
         removeAllViews();rows.clear();custom=null;
         LinearLayout head=app.row(true);
@@ -60,6 +70,8 @@ final class QuestionCard extends LinearLayout {
         head.addView(new Glyph(app,"close",app.GRAY,18,44,"收起问题",v->fold(true)),d(44),d(44));
         addView(head);
         JSONObject q=questions.optJSONObject(page);
+        boolean multiple=q.optBoolean("multiple");
+        JSONArray descriptions=q.optJSONArray("descriptions");
         ScrollView viewport=new ScrollView(app){
             protected void onMeasure(int w,int h){
                 int height=app.root.getHeight();
@@ -70,7 +82,7 @@ final class QuestionCard extends LinearLayout {
             }
         };
         LinearLayout list=app.row(false);viewport.addView(list);addView(viewport);
-        TextView title=app.label(q.optString("title"),16,app.INK,true);
+        TextView title=app.label(q.optString("title")+(multiple?"（可多选）":""),16,app.INK,true);
         title.setPadding(d(9),d(5),d(9),d(12));list.addView(title);
         JSONArray options=q.optJSONArray("options");
         for(int i=0;i<options.length();i++){
@@ -81,11 +93,20 @@ final class QuestionCard extends LinearLayout {
             number.setGravity(Gravity.CENTER);
             row.addView(number,d(25),d(25));
             TextView label=app.label(options.optString(i),15,app.INK,false);
-            label.setPadding(d(10),0,d(4),0);row.addView(label,app.flex());
-            row.addView(new Glyph(app,"arrow",app.INK,19,24,null,null),d(24),d(32));
+            String detail=descriptions==null?"":descriptions.optString(i);
+            LinearLayout words=app.row(false);words.setPadding(d(10),0,d(4),0);
+            words.addView(label);
+            if(!detail.isEmpty())words.addView(app.label(detail,13,app.GRAY,false));
+            row.addView(words,app.flex());
+            row.addView(new Glyph(app,multiple?"check":"arrow",app.INK,19,24,null,null),d(24),d(32));
             row.setFilterTouchesWhenObscured(true);
             row.setOnClickListener(v->{
                 if(app.deciding)return;
+                if(multiple){
+                    Set<Integer> choices=selected.get(page);
+                    if(!choices.add(index))choices.remove(index);
+                    app.hideInput();updateMultiple();return;
+                }
                 if(custom!=null){custom.setText("");custom.clearFocus();}
                 app.hideInput();answers[page]=index;paint();
             });
@@ -100,14 +121,17 @@ final class QuestionCard extends LinearLayout {
             custom.setPadding(d(2),d(5),0,d(5));custom.setTextColor(app.INK);
             custom.setHintTextColor(app.GRAY);custom.setMaxLines(3);custom.setMinHeight(d(44));
             boolean compact=getResources().getConfiguration().screenWidthDp<360;
-            custom.setHint(options.length()==0?"填写回复":compact?"自填回复":"或自行撰写回复");
+            custom.setHint(multiple?"补充回复":options.length()==0?"填写回复":compact?"自填回复":"或自行撰写回复");
             custom.setFilters(new InputFilter[]{new InputFilter.LengthFilter(2000)});
-            if(answers[page] instanceof String)custom.setText((String)answers[page]);
+            if(multiple)custom.setText(notes[page]);
+            else if(answers[page] instanceof String)custom.setText((String)answers[page]);
             custom.addTextChangedListener(new TextWatcher(){
                 public void beforeTextChanged(CharSequence s,int start,int count,int after){}
                 public void onTextChanged(CharSequence s,int start,int before,int count){}
                 public void afterTextChanged(Editable s){
-                    String text=s.toString().trim();answers[page]=text.isEmpty()?null:text;paint();
+                    String text=s.toString().trim();
+                    if(multiple){notes[page]=text;updateMultiple();return;}
+                    answers[page]=text.isEmpty()?null:text;paint();
                 }
             });
             bar.addView(custom,app.flex());
@@ -123,7 +147,7 @@ final class QuestionCard extends LinearLayout {
         if(collapsed)return;
         for(int i=0;i<rows.size();i++){
             LinearLayout row=rows.get(i);
-            boolean chosen=Integer.valueOf(i).equals(answers[page]);
+            boolean chosen=selected.get(page).contains(i)||Integer.valueOf(i).equals(answers[page]);
             row.setSelected(chosen);app.box(row,chosen?app.SUB:app.BG,14);
             View number=row.getChildAt(0);app.box(number,chosen?app.MINT:app.SUB,6);
             ((GradientDrawable)number.getBackground()).setStroke(1,app.LINE);
@@ -133,7 +157,7 @@ final class QuestionCard extends LinearLayout {
     }
     void advance(boolean skip){
         if(app.questionCard!=this||app.deciding||!app.online()||(!skip&&answers[page]==null))return;
-        if(skip)answers[page]=null;
+        if(skip){answers[page]=null;selected.get(page).clear();notes[page]=null;}
         app.hideInput();
         if(page+1<answers.length){page++;render();return;}
         JSONArray values=new JSONArray();
