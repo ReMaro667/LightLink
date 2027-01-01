@@ -229,6 +229,26 @@ public class SidebarTest {
         ((View)findText(a.body,"验证记录").getParent()).performClick();settle();
         assertEquals("测试通过",findText(a.body,"测试通过").getText().toString());
     }
+    @Test @Config(qualifiers="w320dp-h568dp-night-mdpi")
+    public void activityBeforeTextAndDuringReply()throws Exception{
+        a.computers=a.computers.remember("a","1");s.hide();settle();
+        JSONObject prompt=new JSONObject().put("role","me").put("text","测试").put("turnId","T");
+        JSONObject live=new JSONObject(prompt.toString()).put("activity",new JSONObject().put("commands",1));
+        a.showChat(new JSONObject().put("messages",new JSONArray().put(live)).put("busy",true));settle();
+        assertEquals(2,a.body.getChildCount());
+        assertNotNull(findText(a.body,"已运行 1 条命令"));
+        JSONObject reply=new JSONObject().put("role","codex").put("text","正在处理").put("turnId","T");
+        JSONArray rows=new JSONArray().put(prompt).put(reply);
+        a.showChat(new JSONObject().put("messages",rows).put("busy",true).put("prefix","p"));settle();
+        assertNull(findText(a.body,"已运行 1 条命令"));
+        JSONObject last=new JSONObject(reply.toString()).put("activity",new JSONObject().put("files",2).put("commands",12));
+        a.showChat(new JSONObject().put("lastMessage",last).put("prefix","p"));settle();
+        TextView counts=findText(a.body,"已编辑 2 个文件  ·  已运行 12 条命令");
+        assertTrue(counts.isShown());
+        assertTrue(findText(a.body,"正在处理").isShown());
+        assertEquals(2,a.body.getChildCount());
+    }
+
     @Test public void turnKeepsExpandedProgressAcrossDelta()throws Exception{
         a.computers=a.computers.remember("a","1");s.hide();settle();
         JSONArray rows=new JSONArray();

@@ -11,6 +11,7 @@ final class ChatRows {
         final List<String> parts=new ArrayList<>();
         final List<String> answer;
         int progress;
+        String activity="";
         boolean answerStarted;
 
         Row(String key,boolean me,List<String> answer){
@@ -31,14 +32,23 @@ final class ChatRows {
         }
         boolean same(Row other){
             return key.equals(other.key)&&header==other.header&&me==other.me
-                    &&progress==other.progress&&parts.equals(other.parts)
+                    &&progress==other.progress&&activity.equals(other.activity)&&parts.equals(other.parts)
                     &&(!header||answer.equals(other.answer));
         }
+    }
+
+    private static String summary(JSONObject counts){
+        if(counts==null)return "";
+        int files=counts.optInt("files"),commands=counts.optInt("commands");
+        String edits=files>0?"已编辑 "+files+" 个文件":"";
+        String runs=commands>0?"已运行 "+commands+" 条命令":"";
+        return edits.isEmpty()?runs:runs.isEmpty()?edits:edits+"  ·  "+runs;
     }
 
     static List<Row> group(JSONArray lines)throws JSONException{
         List<Row> rows=new ArrayList<>();
         Map<String,List<String>> answers=new HashMap<>();
+        Map<String,Row> headers=new HashMap<>();
         Map<String,Integer> segments=new HashMap<>();
         String current="";
         Row row=null;
@@ -57,8 +67,23 @@ final class ChatRows {
                 segments.put(turn,segment+1);
                 row=new Row(turn+"/"+segment,me,answers.computeIfAbsent(turn,k->new ArrayList<>()));
                 rows.add(row);
+                if(row.header)headers.put(turn,row);
             }
             row.add(text,item.optString("phase",""));
+            String activity=summary(item.optJSONObject("activity"));
+            if(!activity.isEmpty()){
+                Row header=headers.get(turn);
+                if(header==null){
+                    // A tool may finish before the first word of the reply.
+                    int segment=segments.get(turn);
+                    segments.put(turn,segment+1);
+                    header=new Row(turn+"/"+segment,false,row.answer);
+                    headers.put(turn,header);
+                    rows.add(header);
+                    row=header;
+                }
+                header.activity=activity;
+            }
         }
         return rows;
     }

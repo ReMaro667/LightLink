@@ -38,6 +38,9 @@ class Fixture(BaseHTTPRequestHandler):
             name="exec_command" if "exec_command" in tools else "shell_command"
             command="powershell.exe -NoProfile -Command \"Write-Output lightlink-check\""
             args={"cmd" if name=="exec_command" else "command":command}
+            if getattr(self.server,"edit",False):
+                args={"cmd" if name=="exec_command" else "command":
+                      "apply_patch <<'PATCH'\n*** Begin Patch\n*** Add File: check.txt\n+hello\n*** End Patch\nPATCH"}
             if getattr(self.server,"question",False):
                 name="request_user_input_async"
                 args={"questions":[{"title":"Choose color","options":["Blue","Orange"]},
@@ -49,6 +52,8 @@ class Fixture(BaseHTTPRequestHandler):
                 self.server.release.wait(8)
             output=[m.get("output") for m in body.get("input",[]) if m.get("type")=="function_call_output"]
             self.server.output=str(output[-1:])
+            if hasattr(self.server,"resume_reply"):
+                self.server.resume_reply.wait(8)
             item=dict(type="message",id="msg_test",role="assistant",
                       content=[dict(type="output_text",text="Fixture complete")])
         event("response.output_item.done",item=item,output_index=0)
@@ -74,7 +79,9 @@ requires_openai_auth = false
             os.environ.pop(key,None)
         agent.gate=Gate(True, timeout=15)
         tid=None
-        for answer in ("reject","once"):
+        for edit,answer in ((False,"reject"),(False,"once"),(True,"reject"),(True,"once")):
+            model.edit=edit
+            model.resume_reply=threading.Event()
             model.issue=True
             model.output=""
             tid=agent.start(tid,"Run the local fixture command.")["id"]
@@ -82,16 +89,33 @@ requires_openai_auth = false
             while agent.busy and not agent.gate.view(tid) and time.monotonic()<end:
                 time.sleep(.1)
             req=agent.gate.view(tid)
-            assert req and "lightlink-check" in req["detail"], (agent.errors,agent.busy,model.issue)
+            assert req and ("check.txt" if edit else "lightlink-check") in req["detail"], (agent.errors,agent.busy,model.issue)
+            assert req["kind"]==("修改文件" if edit else "执行命令")
+            assert "activity" not in agent.read(tid)["messages"][-1]
             agent.gate.decide(tid,req["id"],answer)
+            expected=None if answer=="reject" else dict(files=int(edit),commands=int(not edit))
+            try:
+                until=time.monotonic()+6
+                while time.monotonic()<until:
+                    if model.output and agent.read(tid)["messages"][-1].get("activity")==expected:
+                        break
+                    time.sleep(.05)
+                else:
+                    raise AssertionError("live count mismatch")
+                assert agent.busy==tid
+            finally:
+                model.resume_reply.set()
             while agent.busy and time.monotonic()<end:
                 time.sleep(.1)
             assert not agent.busy and not agent.errors,agent.errors
+            assert agent.read(tid)["messages"][-1].get("activity")==expected
+            if edit:
+                assert (project/"check.txt").is_file()==(answer=="once")
             if answer=="reject":
                 assert "rejected by user" in model.output.lower(), model.output[:300]
-            else:
+            elif not edit:
                 assert "lightlink-check" in model.output and "code 0" in model.output, model.output[:300]
-            print("PASS Codex App Server decision",answer,flush=True)
+            print("PASS Codex App Server decision + live and history counts",req["kind"],answer,flush=True)
 
 
 if __name__=="__main__":

@@ -32,6 +32,13 @@ public final class MobileContract {
         check(ChatRows.group(lines).get(1).progress==0,"multiple final chunks should stay visible");
         lines.getJSONObject(1).put("phase","partial_answer");
         check(ChatRows.group(lines).get(1).progress==0,"partial answer disappeared");
+        lines.getJSONObject(4).put("activity",new JSONObject().put("files",2).put("commands",0));
+        List<ChatRows.Row> activity=ChatRows.group(lines);
+        check(activity.get(1).activity.equals("已编辑 2 个文件"),"counts missing from first header");
+        check(activity.get(3).activity.isEmpty()&&activity.get(4).activity.isEmpty(),"duplicate or leaked activity");
+        check(activity.get(1).answer.equals(rows.get(1).answer),"activity copied into chat text");
+        lines.getJSONObject(4).getJSONObject("activity").put("files",3);
+        check(!activity.get(1).same(ChatRows.group(lines).get(1)),"missed activity-only update");
     }
     static void testDrafts() throws Exception{
         testTurns();

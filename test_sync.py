@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 from unittest.mock import patch, Mock
 
-from bridge import Projects, SecureHost, Problem, TurnPreview, chat_snapshot
+from bridge import Projects, SecureHost, Problem, TurnPreview, chat_snapshot, public_history
 
 
 class SyncTests(unittest.TestCase):
@@ -230,6 +230,40 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(p.items()[-1],dict(role="codex", text="ab", turnId="one", phase="partial_answer"))
         event("item/completed",item={"type":"agentMessage","id":"agent","text":"final","phase":"final_answer"})
         self.assertEqual(p.items(),[prompt, dict(role="codex", text="final", turnId="one", phase="final_answer")])
+
+    def test_activity_is_per_turn_private_and_incremental(self):
+        preview=TurnPreview("test","T",[],"任务")
+        def event(item,turn="T"):
+            preview.receive(dict(method="item/completed",params=dict(threadId="test",turnId=turn,item=item)))
+        reply=dict(type="agentMessage",id="reply",text="完成")
+        command=dict(type="commandExecution",id="x",status="completed",command="hidden",aggregatedOutput="hidden")
+        edit=dict(type="fileChange",id="e",status="completed",changes=[
+            dict(path="hidden/A.java",diff="hidden"),dict(path="hidden/b.java")])
+        event(command,"other")
+        event(dict(edit,status="declined"))
+        event(dict(command,status="failed",exitCode=None))
+        self.assertNotIn("activity",preview.items()[0])
+        event(command)
+        self.assertEqual(preview.items()[0]["activity"],dict(files=0,commands=1))
+        event(reply)
+        first=chat_snapshot(dict(messages=preview.items()),dict(version="",prefix=""))
+        event(command)
+        event(edit)
+        more=dict(edit,id="f",changes=[dict(path=r"hidden\.\a.java")])
+        event(more)
+        failed=dict(command,id="y",status="failed",exitCode=1)
+        event(failed)
+        rows=preview.items()
+        self.assertNotIn("activity",rows[0])
+        self.assertEqual(rows[-1]["activity"],dict(files=2,commands=2))
+        self.assertNotIn("hidden",json.dumps(rows))
+        delta=chat_snapshot(dict(messages=rows),first)
+        self.assertEqual(delta["lastMessage"],rows[-1])
+        history=public_history(dict(turns=[
+            dict(id="T",items=[dict(type="userMessage",text="任务"),command,command,edit,more,failed,reply]),
+            dict(id="U",items=[reply])]))
+        self.assertEqual(history[:-1],rows)
+        self.assertNotIn("activity",history[-1])
 
     def test_public_history_preserves_turns(self):
         key = self.keys[0]

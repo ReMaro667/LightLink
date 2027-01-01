@@ -5,6 +5,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import ntpath
 import os
 import queue
 import secrets
@@ -71,13 +72,44 @@ def public_message(role, text, turn_id, phase=None):
     return row
 
 
+class TurnActivity:
+    """Count completed work locally. Keep paths, commands and outputs off the wire."""
+    def __init__(self):
+        self.files = set()
+        self.commands = set()
+
+    def record(self, item):
+        status = item.get("status")
+        if item.get("type") == "commandExecution":
+            key = item.get("id")
+            # A non-zero exit code still means the command ran. Approval alone does not.
+            ran = status == "completed" or (status == "failed" and type(item.get("exitCode")) is int)
+            if ran and isinstance(key, str) and key:
+                self.commands.add(key)
+        elif item.get("type") == "fileChange" and status == "completed":
+            for change in item.get("changes") or []:
+                path = change.get("path") if isinstance(change, dict) else None
+                if isinstance(path, str) and path:
+                    self.files.add(ntpath.normcase(ntpath.normpath(path)))
+
+    def attach(self, rows, index):
+        # Only the last message in a turn changes, so prefix deltas still work.
+        if self.files or self.commands:
+            rows[index] = dict(rows[index], activity=dict(files=len(self.files), commands=len(self.commands)))
+
+
 def public_history(thread, card=None):
-    """Only send chat text and grouping metadata, never raw App Server events."""
+    """Only send chat text, grouping metadata and counts, never raw App Server events."""
     rows = []
     for turn in reversed(thread["turns"]):
+        last = len(rows)
+        activity = TurnActivity()
         for item in reversed(turn["items"]):
             kind = item["type"]
             if kind not in ("userMessage", "agentMessage"):
+                activity.record(item)
+                continue
+            if len(rows) == 100:
                 continue
             if card and turn.get("id")==card.turn and item.get("id")==card.item and kind=="agentMessage":
                 continue
@@ -90,8 +122,10 @@ def public_history(thread, card=None):
                 continue
             role = "me" if kind == "userMessage" else "codex"
             rows.append(public_message(role, text, turn.get("id"), item.get("phase")))
-            if len(rows) == 100:
-                return rows[::-1]
+        if len(rows) > last:
+            activity.attach(rows, last)
+        if len(rows) == 100:
+            break
     return rows[::-1]
 
 
@@ -106,6 +140,7 @@ class TurnPreview:
         self.parts = {}
         self.phases = {}
         self.responses = set()
+        self.activity = TurnActivity()
 
     def receive(self, event):
         params = event.get("params") or {}
@@ -122,6 +157,7 @@ class TurnPreview:
                 self.phases[item["id"]] = item.get("phase")
         elif method == "item/completed":
             item = params.get("item") or {}
+            self.activity.record(item)
             answered = replies(item)
             if answered and isinstance(item.get("id"),str):
                 self.parts[item["id"]] = ["\n".join(f"{title}\n{answer}" for title,answer in answered)]
@@ -135,7 +171,9 @@ class TurnPreview:
     def items(self, card=None):
         rows = [public_message("me" if key in self.responses else "codex", "".join(parts), self.turn_id, self.phases.get(key))
                 for key, parts in self.parts.items() if not card or key!=card.item]
-        return (self.base + [row for row in rows if row["text"].strip()])[-100:]
+        visible = (self.base + [row for row in rows if row["text"].strip()])[-100:]
+        self.activity.attach(visible, -1)
+        return visible
 
 
 class Bridge:

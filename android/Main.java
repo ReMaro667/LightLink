@@ -980,7 +980,13 @@ public final class Main extends Activity {
                 }
                 byline.addView(new Space(this),dp(6),1);
                 byline.addView(label(assistant,15,INK,true),flex());
-                byline.addView(copyButton("复制全文",TextUtils.join("\n\n",line.answer)));cell.addView(byline);
+                if(!line.answer.isEmpty())byline.addView(copyButton("复制全文",TextUtils.join("\n\n",line.answer)));
+                cell.addView(byline);
+                if(!line.activity.isEmpty()){
+                    TextView summary=label(line.activity,13,GRAY,false);
+                    summary.setPadding(0,dp(4),0,dp(8));
+                    cell.addView(summary);
+                }
             }
             if(line.progress>0){
                 LinearLayout details=row(false);
