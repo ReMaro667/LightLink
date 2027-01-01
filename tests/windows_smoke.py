@@ -12,6 +12,7 @@ from unittest.mock import patch
 from PIL import ImageGrab
 
 import desktop
+import windows_firewall as fw
 import windows_tray as tray
 from cryptography.hazmat.primitives import serialization
 
@@ -80,6 +81,64 @@ def check_tray(app, cache, auth):
     root.state("normal")
     settle()
     print("PASS tray: close, HTTPS while hidden, restore, relaunch, Explorer restart and cancel busy exit")
+
+
+def check_firewall():
+    """Check the real Tk controls with synthetic policy and no administrator prompts."""
+    def wait_for(predicate):
+        until = time.time()+7
+        while time.time()<until:
+            root.update()
+            if predicate():
+                root.update()
+                return
+            time.sleep(.02)
+        raise AssertionError("firewall UI timed out")
+    missing = fw.Check("missing","WLAN",17)
+    public = fw.Check("public","WLAN",17)
+    results = [public,missing,fw.Check("cancelled","WLAN",17),fw.Check("allowed","WLAN",17),missing]
+    with tempfile.TemporaryDirectory(dir=".tools") as tmp, \
+         patch("desktop.find_codex"),patch("desktop.PRIVATE",[ipaddress.ip_network("127.0.0.0/8")]), \
+         patch("dashboard.project_file",return_value=Path(tmp).resolve()/"projects.json"), \
+         patch("desktop.messagebox.showwarning",side_effect=AssertionError), \
+         patch("windows_firewall.check",side_effect=results) as check:
+        root=tk.Tk()
+        original=desktop.Window.start
+        def startup(app):
+            app.check_on_start=True
+            original(app)
+        with patch.object(desktop.Window,"start",startup):
+            app=desktop.Window(root,[],ipaddress.ip_address("127.0.0.1"))
+        try:
+            wait_for(lambda:app.firewall_result==public)
+            assert app.notice.winfo_ismapped() and not app.listening and check.call_count==1
+            assert app.network_settings.winfo_ismapped()
+            with patch("os.startfile") as settings:
+                app.network_settings.invoke()
+                settings.assert_called_once_with("ms-settings:network-status")
+            app.notice_action.invoke()
+            wait_for(lambda:app.firewall_result==missing)
+            assert not app.network_settings.winfo_ismapped() and check.call_args.args[-1] is None
+            assert str(app.connection["state"])=="disabled"
+            ImageGrab.grab(window=int(root.frame(),16)).save(".tools/firewall-notice.png")
+            root.geometry(f"{app.u(772)}x{app.u(505)}")
+            root.update()
+            assert app.notice_text.winfo_width()>=app.u(240)
+            app.notice_action.invoke()
+            wait_for(lambda:not app.checking_firewall)
+            assert check.call_args.args[-1]==missing and app.firewall_result.state=="cancelled"
+            assert app.notice.winfo_ismapped() and not app.listening
+            app.notice_action.invoke()
+            wait_for(lambda:app.listening)
+            assert not app.notice.winfo_ismapped() and str(app.connection["state"])=="normal"
+            app.firewall_link.invoke()
+            wait_for(lambda:app.firewall_result==missing)
+            app.notice_skip.invoke()
+            root.update()
+            assert not app.notice.winfo_ismapped() and app.listening and check.call_count==5
+            print("PASS firewall: public, missing, UAC cancellation, retry, verified, manual check, skip")
+        finally:
+            app.quit()
 
 
 def check():
@@ -313,3 +372,4 @@ def check():
 
 if __name__=="__main__":
     check()
+    check_firewall()

@@ -13,6 +13,7 @@ from PIL import Image, ImageDraw, ImageTk
 from bridge import Projects, SecureHost, Problem, PRIVATE, lan_ip
 from dashboard import Dashboard
 import dashboard
+import windows_firewall as firewall
 from pairing import Pairing
 from sync_probe import find_codex
 
@@ -116,6 +117,11 @@ class Window:
         self.ip = ip
         self.ready = queue.SimpleQueue()
         self.panel = None
+        self.listening = False
+        self.firewall_result = None
+        self.checking_firewall = False
+        self.tick_timer = None
+        self.check_on_start = sys.platform == "win32" and getattr(sys, "frozen", False)
         self.starting = False
         self.ending = False
         self.logs = Events()
@@ -157,13 +163,15 @@ class Window:
             tab.config(anchor="w",font=self.font(15,True),pady=u(11),compound="left",text="  "+title)
             tab.pack(fill="x",padx=u(14),pady=u(4))
             self.tabs.append(tab)
-        self.text(sidebar,"按项目授权    ·    v0.11",12,MUTED).pack(side="bottom",anchor="w",padx=u(23),pady=u(21))
+        self.text(sidebar,"按项目授权    ·    v0.12",12,MUTED).pack(side="bottom",anchor="w",padx=u(23),pady=u(21))
         self.body=tk.Frame(root,bg=WHITE)
         self.body.pack(fill="both",expand=True)
         footer = tk.Frame(self.body,bg=WHITE)
         footer.pack(side="bottom",fill="x",padx=u(27),pady=(0,u(20)))
         self.endpoint = self.text(footer,"正在查找局域网接口…",12,MUTED)
         self.endpoint.pack(side="left")
+        self.firewall_link = self.button(footer,"检查防火墙",self.check_firewall)
+        self.firewall_link.config(bg=WHITE,padx=u(6),font=self.font(12,True))
         self.remote_button = self.button(footer,"远程连接 · 未启用",self.remote_settings)
         self.remote_button.pack(side="right")
         self.home = tk.Frame(self.body,bg=WHITE)
@@ -256,6 +264,19 @@ class Window:
         self.badge.pack(fill="x")
         self.desc=self.text(summary,"正在检查本机网络",13,MUTED)
         self.desc.pack(fill="x",pady=(u(5),0))
+
+        self.notice = tk.Frame(self.home,bg=BG)
+        self.notice_skip = self.button(self.notice,"跳过",self.skip_firewall)
+        self.notice_skip.config(bg=BG,fg=MUTED,padx=u(8))
+        self.notice_skip.pack(side="right",padx=(0,u(6)))
+        self.notice_action = self.button(self.notice,"允许连接",self.allow_firewall,True)
+        self.notice_action.pack(side="right",padx=u(6))
+        self.network_settings = self.button(self.notice,"网络设置",self.open_network_settings)
+        self.network_settings.config(bg=BG,padx=u(6))
+        self.notice_text = self.text(self.notice,"",13,INK)
+        self.notice_text.config(justify="left")
+        self.notice_text.pack(side="left",fill="x",expand=True,padx=u(12),pady=u(11))
+        self.notice_text.bind("<Configure>",lambda ev:self.notice_text.config(wraplength=max(1,ev.width)))
 
         self.pair=tk.Frame(self.home,bg=WHITE)
         self.code=tk.Label(self.pair,bg="#ffffff",bd=0,padx=0,pady=0)
@@ -424,7 +445,8 @@ class Window:
                 ip=self.ip or lan_ip()
                 if not ip or not any(ip in network for network in PRIVATE):
                     raise ValueError("没有找到局域网地址，请连接家庭或办公网络后重试")
-                host=SecureHost(ip,0,Projects(),store=Pairing(dashboard.project_file().with_name("pairing.bin")))
+                host=SecureHost(ip,0,Projects(),store=Pairing(dashboard.project_file().with_name("pairing.bin")),
+                                defer_listen=self.check_on_start)
                 try:
                     self.ready.put(Dashboard(host, initial=self.initial))
                 except Exception:
@@ -435,6 +457,98 @@ class Window:
                 self.ready.put(exc)
         threading.Thread(target=worker,daemon=True).start()
 
+    def listen(self):
+        if self.listening:
+            return
+        host = self.panel.host
+        if self.check_on_start:
+            try:
+                host.server_activate()
+            except OSError as exc:
+                self.endpoint.config(text="局域网启动失败")
+                log.error("无法启动局域网监听 · %s",exc)
+                return
+        threading.Thread(target=host.serve_forever,kwargs={"poll_interval":.2},daemon=True).start()
+        self.listening = True
+        endpoint = f"{host.server_address[0]}:{host.server_port}"
+        self.endpoint.config(text="局域网服务运行中  ·  "+endpoint)
+        self.connection.config(state="normal")
+        log.info("局域网服务已启动 · %s",endpoint)
+
+    def check_firewall(self, consent=None):
+        if self.checking_firewall or not self.panel or self.ending:
+            return
+        self.checking_firewall = True
+        self.firewall_link.config(text="正在检查…",state="disabled")
+        self.notice_action.config(state="disabled")
+        self.notice_skip.config(state="disabled")
+        if consent:
+            self.notice_text.config(text="正在核对网络并申请 Windows 管理员授权…")
+        elif not self.listening:
+            self.desc.config(text="正在检查 Windows 防火墙…")
+            self.endpoint.config(text="正在检查局域网权限…")
+        ip,port = self.panel.host.server_address
+        def worker():
+            self.ready.put(firewall.check(ip,port,consent))
+        threading.Thread(target=worker,daemon=True).start()
+
+    def allow_firewall(self):
+        result = self.firewall_result
+        if result and result.state in ("missing","cancelled","failed"):
+            self.check_firewall(firewall.Check("missing",result.interface,result.index))
+
+    def open_network_settings(self):
+        import os
+        try:
+            os.startfile("ms-settings:network-status")
+        except OSError:
+            self.alert("请打开 Windows 设置中的「网络和 Internet」查看当前网络属性。")
+
+    def skip_firewall(self):
+        self.notice.pack_forget()
+        self.listen()
+        self.firewall_link.config(text="检查防火墙")
+        log.info("已关闭防火墙提示")
+
+    def show_firewall(self, result):
+        self.checking_firewall = False
+        self.firewall_result = result
+        state = result.state
+        messages = {
+            "allowed":"当前网络已放行轻连",
+            "disabled":"当前网络未启用 Windows 防火墙",
+            "missing":"未找到当前程序的防火墙放行规则",
+            "cancelled":"已取消管理员授权，未添加规则",
+            "failed":"未能确认放行，请重试或联系管理员",
+            "blocked":"存在阻止轻连的规则，请在 Windows 防火墙中核对",
+            "custom":"存在自定义网络限制，请核对防火墙设置",
+            "public":"当前为公用网络。仅在信任此网络时，将其设为专用后重新检查。",
+            "policy":"当前网络由系统策略管理，请联系管理员",
+            "unknown":"防火墙检查未完成，仍可尝试连接",
+        }
+        message = messages[state]
+        ok = state in ("allowed","disabled")
+        prompt = state in ("missing","cancelled","failed")
+        (log.info if ok else log.warning)("防火墙 · %s · %s",result.interface,message)
+        self.firewall_link.config(text="防火墙已放行" if state=="allowed" else "检查防火墙",state="normal")
+        self.notice.pack_forget()
+        self.network_settings.pack_forget()
+        if state=="public":
+            self.network_settings.pack(side="right",after=self.notice_action)
+        elif not prompt:
+            self.listen()
+        if ok:
+            return
+        if prompt:
+            message += "\n仅允许专用网络（"+result.interface+"）同一子网内的设备通过 TCP 连接此程序。"
+        self.notice_text.config(text=message)
+        self.notice_action.config(text="允许连接" if prompt else "重新检查",state="normal",
+                                  command=self.allow_firewall if prompt else self.check_firewall)
+        self.notice_skip.config(text="跳过" if prompt or not self.listening else "关闭",state="normal")
+        self.notice.pack(fill="x",after=self.hero,pady=(0,self.u(6)))
+        if not self.listening:
+            self.endpoint.config(text="等待局域网授权")
+
     def tick(self):
         if self.ending:
             return
@@ -442,7 +556,9 @@ class Window:
             if not self.ready.empty():
                 item=self.ready.get_nowait()
                 self.starting=False
-                if isinstance(item,Exception):
+                if isinstance(item,firewall.Check):
+                    self.show_firewall(item)
+                elif isinstance(item,Exception):
                     log.error("服务启动失败 · %s",item)
                     self.badge.config(text="服务未启动",fg="#a23c26")
                     self.phone.config(image=self.icon("phone","#c6392e"))
@@ -452,18 +568,19 @@ class Window:
                 else:
                     self.panel=item
                     host=item.host
-                    threading.Thread(target=host.serve_forever,kwargs={"poll_interval":.2},daemon=True).start()
                     host.start_relay()
-                    endpoint=f"{host.server_address[0]}:{host.server_port}"
-                    self.endpoint.config(text="局域网服务运行中    ·    "+endpoint)
-                    log.info("局域网服务已启动 · %s",endpoint)
                     self.add_button.config(state="normal")
-                    self.connection.config(state="normal")
+                    if self.check_on_start:
+                        self.firewall_link.pack(side="left",padx=self.u(7))
+                        self.check_firewall()
+                    else:
+                        self.listen()
             if self.panel:
                 self.update_panel()
             self.drain()
         finally:
-            self.root.after(500,self.tick)
+            if not self.ending:
+                self.tick_timer = self.root.after(500,self.tick)
 
     def update_panel(self):
         if self.last_error!=self.panel.warning:
@@ -478,6 +595,14 @@ class Window:
         relay=self.panel.host.relay
         self.remote_button.config(text="远程连接 · "+(relay.status if relay else "未启用"))
         self.remote.refresh()
+        if not self.listening and not state["paired"]:
+            self.badge.config(text="正在启动" if self.checking_firewall else "等待局域网授权")
+            note = "点「允许连接」后，请确认系统授权"
+            if self.firewall_result and self.firewall_result.state=="public":
+                note = "公用网络下不会申请防火墙放行"
+            self.desc.config(text="正在检查 Windows 防火墙…" if self.checking_firewall else note)
+            self.connection.config(text="显示配对码",state="disabled")
+            return
         presence=state["presence"]
         labels={"online":"手机在线","waiting":"等待配对","background":"手机在后台","idle":"已配对 · 暂无活动"}
         if self.presence!=presence:
@@ -719,12 +844,15 @@ class Window:
             if not messagebox.askyesno("退出轻连","仍有会话正在回复。确定要中断并退出吗？",parent=self.root):
                 return
         self.ending=True
+        if self.tick_timer is not None:
+            self.root.after_cancel(self.tick_timer)
         if self.tray:
             self.tray.close()
         self.root.withdraw()
         if self.panel:
             host=self.panel.host
-            host.shutdown()
+            if self.listening:
+                host.shutdown()
             host.server_close()
             host.projects.close()
         log.removeHandler(self.logs)

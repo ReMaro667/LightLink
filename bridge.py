@@ -538,7 +538,7 @@ class Receipts:
 
 
 class SecureHost(ThreadingHTTPServer):
-    def __init__(self, ip, port, bridge, *, store=None):
+    def __init__(self, ip, port, bridge, *, store=None, defer_listen=False):
         self.store = store
         self.relay = None
         self.record = None
@@ -558,7 +558,14 @@ class SecureHost(ThreadingHTTPServer):
             self.projects.add(bridge.root, bridge)
         self.guard = threading.Lock()
         self.device = socket.gethostname()
-        super().__init__((str(ip), saved["port"] if saved else port), Api)
+        super().__init__((str(ip), saved["port"] if saved else port), Api, bind_and_activate=False)
+        try:
+            self.server_bind()
+            if not defer_listen:
+                self.server_activate()
+        except Exception:
+            self.server_close()
+            raise
         self._reset()
         if saved:
             self.record = saved
