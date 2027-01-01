@@ -27,6 +27,7 @@ from reportlab.graphics.barcode.qr import QrCodeWidget
 from sync_probe import Server
 from link_error import Problem
 from approvals import Gate, codex_decision
+from desktop_questions import DesktopQuestions, replies
 
 log = logging.getLogger("lightlink")
 
@@ -80,6 +81,9 @@ def public_history(thread):
                 continue
             text = item.get("text") or "".join(c.get("text", "") for c in item.get("content", [])
                                                 if isinstance(c, dict))
+            answers = replies(item)
+            if answers:
+                text = "\n".join(f"{title}\n{answer}" for _,_,title,answer in answers)
             if not text.strip():
                 continue
             role = "me" if kind == "userMessage" else "codex"
@@ -131,6 +135,7 @@ class Bridge:
         self.busy = None
         self.preview = None
         self.gate = Gate()
+        self.desktop_questions = DesktopQuestions()
         self.errors = {}
         self.owns_reader = reader is None
         self.reader = reader or Reader()
@@ -170,9 +175,14 @@ class Bridge:
             pending = self.busy == tid
             error = self.errors.get(tid, "")
             items = self.preview.items() if pending and self.preview else None
+        result = {"busy": pending, "error": error}
         if items is None:
-            items = public_history(self.history(tid))
-        return {"messages": items, "busy": pending, "error": error}
+            thread = self.history(tid)
+            items = public_history(thread)
+            question = self.desktop_questions.view(thread,tid)
+            if question:
+                result["desktopQuestion"] = question
+        return dict(result,messages=items)
 
     def start(self, tid, prompt):
         if not isinstance(prompt, str) or not 0 < len(prompt.strip()) <= 8000:
@@ -581,6 +591,30 @@ class SecureHost(ThreadingHTTPServer):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
 
+    def rebind(self, ip):
+        """Replace a stopped listener without closing projects, the relay or in-flight requests."""
+        if not any(ip in subnet for subnet in PRIVATE):
+            raise ValueError("需要局域网 IPv4 地址")
+        with self.guard:
+            sock = socket.socket(self.address_family, self.socket_type)
+            try:
+                if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                # Paired clients learn IP changes via the relay, but retain the original port.
+                sock.bind((str(ip), self.server_port if self.token else 0))
+                if not self.token:
+                    context, cert, identity = tls_context(ip)
+            except Exception:
+                sock.close()
+                raise
+            self.socket.close()
+            self.socket = sock
+            self.server_address = sock.getsockname()
+            self.server_name, self.server_port = self.server_address
+            if not self.token:
+                self.context, self.cert, self.identity = context, cert, identity
+                self._reset()
+
     def _reset(self):
         self.code = secrets.token_urlsafe(24)
         self.expiry = time.monotonic()+300
@@ -718,9 +752,13 @@ class SecureHost(ThreadingHTTPServer):
             result = self.projects.inbox(data.get("projectIds"))
             self.validate_read(receipts)
             return snapshot(result, data.get("version"))
-        if route not in ("/list","/read","/send"):
+        if route not in ("/list","/read","/send","/answer"):
             raise Problem(404, "无效请求")
         with self.projects.access(key) as project:
+            if route == "/answer":
+                if not isinstance(project,Bridge):
+                    raise Problem(400,"此项目不支持 Codex 桌面提问")
+                return project.desktop_questions.submit(project,data,lambda:self.validate_read(receipts,key))
             if route == "/list":
                 result = project.list_threads()
                 self.validate_read(receipts,key)

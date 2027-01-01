@@ -522,12 +522,13 @@ public final class Main extends Activity {
         return "";
     }
     void paintReview(){
-        if(!online()||!writable())clearReview();
+        if(!online()||!projects.containsKey(project)||(!writable()&&!isQuestion(pendingReview)))clearReview();
         String other=waitingProject();
         boolean here=pendingReview!=null;
         review.setVisibility(online()&&(here||!other.isEmpty())?View.VISIBLE:View.GONE);
         enable(review,!deciding&&!sending);
-        if(here)review.setText(deciding?"正在提交审批…":"待审批 · "+pendingReview.optString("kind")+"    查看");
+        if(here&&isQuestion(pendingReview))review.setText(deciding?"正在核对桌面回答…":"待回答 · Codex 桌面提问    选择");
+        else if(here)review.setText(deciding?"正在提交审批…":"待审批 · "+pendingReview.optString("kind")+"    查看");
         else if(!other.isEmpty())review.setText("待审批 · "+projects.get(other).optString("name")+"    前往");
     }
     void showReview(){
@@ -544,6 +545,7 @@ public final class Main extends Activity {
             return;
         }
         JSONObject request=pendingReview;
+        if(isQuestion(request)){showQuestion(request);return;}
         LinearLayout content=sheet("审批"+request.optString("kind"));reviewSheet=sheet;
         content.addView(label(machine+" · "+projectName()+" · "+assistantName(project),14,GRAY,true));
         gap(content,10);
@@ -569,23 +571,86 @@ public final class Main extends Activity {
         once.setFilterTouchesWhenObscured(true);
         buttons.addView(once,flex());content.addView(buttons);
     }
+    boolean isQuestion(JSONObject request){
+        return request!=null&&request.optJSONArray("questions")!=null;
+    }
+    void showQuestion(JSONObject request){
+        JSONArray questions=request.optJSONArray("questions");
+        if(questions==null||questions.length()==0||questions.length()>10)return;
+        LinearLayout content=sheet("回答桌面提问");reviewSheet=sheet;
+        content.addView(label(machine+" · "+projectName()+" · Codex",14,GRAY,true));
+        gap(content,6);
+        content.addView(label("将在电脑当前打开的 Codex 对话中选择并发送。回答可能影响电脑接下来的操作。",14,GRAY,false));
+        int[] selected=new int[questions.length()];
+        Arrays.fill(selected,-1);
+        TextView submit=button("提交到电脑",true,v->submitReview(request,null,selected));
+        submit.setFilterTouchesWhenObscured(true);
+        enable(submit,false);
+        for(int i=0;i<questions.length();i++){
+            final int pos=i;
+            JSONObject q=questions.optJSONObject(i);
+            JSONArray options=q==null?null:q.optJSONArray("options");
+            if(options==null||options.length()==0||options.length()>20){closeSheet();return;}
+            gap(content,18);
+            String prefix=questions.length()==1?"":(i+1)+" / "+questions.length()+"   ";
+            content.addView(label(prefix+q.optString("title"),17,INK,true));
+            RadioGroup group=new RadioGroup(this);
+            group.setOrientation(LinearLayout.VERTICAL);
+            group.setOnCheckedChangeListener((g,id)->{
+                RadioButton checked=g.findViewById(id);
+                selected[pos]=checked==null?-1:g.indexOfChild(checked);
+                for(int j=0;j<g.getChildCount();j++){
+                    RadioButton option=(RadioButton)g.getChildAt(j);
+                    boolean chosen=j==selected[pos];
+                    box(option,chosen?MINT:SUB,13);option.setTextColor(chosen?ACCENT:INK);
+                }
+                for(int choice:selected)if(choice<0){enable(submit,false);return;}
+                enable(submit,true);
+            });
+            for(int j=0;j<options.length();j++){
+                RadioButton option=new RadioButton(this);
+                option.setId(View.generateViewId());
+                option.setText(options.optString(j));option.setTextSize(16);option.setTextColor(INK);
+                option.setMinHeight(dp(52));option.setPadding(dp(8),dp(10),dp(12),dp(10));
+                option.setButtonTintList(android.content.res.ColorStateList.valueOf(ACCENT));
+                option.setFilterTouchesWhenObscured(true);box(option,SUB,13);
+                RadioGroup.LayoutParams lp=new RadioGroup.LayoutParams(-1,-2);
+                lp.topMargin=dp(8);group.addView(option,lp);
+            }
+            content.addView(group);
+        }
+        gap(content,18);content.addView(submit);
+    }
     void decide(JSONObject request,boolean allow){
-        if(deciding||request!=pendingReview||!online()||!writable()||!tid.equals(request.optString("threadId")))return;
+        if(!isQuestion(request))submitReview(request,allow?"once":"reject",null);
+    }
+    void submitReview(JSONObject request,String decision,int[] choices){
+        if(deciding||request!=pendingReview||!online()||!projects.containsKey(project)
+                ||!tid.equals(request.optString("threadId")))return;
+        boolean question=isQuestion(request);
+        if(question!=(choices!=null)||(!question&&!writable()))return;
+        JSONArray indices=new JSONArray();
+        if(question){
+            if(choices.length!=request.optJSONArray("questions").length())return;
+            for(int index:choices){if(index<0)return;indices.put(index);}
+        }
         deciding=true;closeSheet();paintReview();
         Link server=link;String key=project,id=tid;int g=generation;
         net.execute(()->{
             String failure="";
             try{
-                server.post("approval",new JSONObject().put("projectId",key).put("id",id)
-                    .put("approvalId",request.getString("id")).put("decision",allow?"once":"reject"));
+                JSONObject data=new JSONObject().put("projectId",key).put("id",id);
+                if(question)server.post("answer",data.put("questionId",request.getString("id")).put("choices",indices));
+                else server.post("approval",data.put("approvalId",request.getString("id")).put("decision",decision));
             }catch(Link.Rejected e){failure=e.getMessage();}
-            catch(Exception e){failure="未能确认审批结果，请核对会话。不会自动重发。";}
+            catch(Exception e){failure="未能确认提交结果，请核对会话。不会自动重发。";}
             String problem=failure;
             ui.post(()->{
                 if(g!=generation||server!=link)return;
                 deciding=false;
                 if(request==pendingReview)clearReview();
                 if(!problem.isEmpty())pop(problem);
+                else if(question)pop("电脑已收到回答");
                 version="";paintStatus();refresh();ping();
             });
         });
@@ -941,13 +1006,14 @@ public final class Main extends Activity {
     void showChat(JSONObject result)throws Exception{
         List<ChatRows.Row> lines=ChatRows.group(transcript.apply(result));busy=result.optBoolean("busy");
         JSONObject approval=result.optJSONObject("approval");
+        if(approval==null)approval=result.optJSONObject("desktopQuestion");
         if(approval==null||!tid.equals(approval.optString("threadId"))||approval.optString("id").isEmpty()){
             clearReview();
         }else if(pendingReview==null||!approval.optString("id").equals(pendingReview.optString("id"))){
             clearReview();pendingReview=approval;
         }
         String err=result.optString("error","");
-        info.setText(!err.isEmpty()?err:pendingReview!=null?"等待你的决定":busy?assistantName(project)+" 正在回复…":"");
+        info.setText(!err.isEmpty()?err:isQuestion(pendingReview)?"请在电脑上保持对应提问可见":pendingReview!=null?"等待你的决定":busy?assistantName(project)+" 正在回复…":"");
         if(!loaded&&err.isEmpty())rememberThread();
         loaded=true;paintStatus();
         boolean bottom=rendered.isEmpty()||body.getHeight()-scroll.getHeight()-scroll.getScrollY()<dp(80);

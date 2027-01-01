@@ -96,7 +96,8 @@ def check_firewall():
         raise AssertionError("firewall UI timed out")
     missing = fw.Check("missing","WLAN",17)
     public = fw.Check("public","WLAN",17)
-    results = [public,missing,fw.Check("cancelled","WLAN",17),fw.Check("allowed","WLAN",17),missing]
+    allowed = fw.Check("allowed","WLAN",17)
+    results = [public,missing,fw.Check("cancelled","WLAN",17),allowed,missing,allowed,allowed]
     with tempfile.TemporaryDirectory(dir=".tools") as tmp, \
          patch("desktop.find_codex"),patch("desktop.PRIVATE",[ipaddress.ip_network("127.0.0.0/8")]), \
          patch("dashboard.project_file",return_value=Path(tmp).resolve()/"projects.json"), \
@@ -137,6 +138,42 @@ def check_firewall():
             root.update()
             assert not app.notice.winfo_ismapped() and app.listening and check.call_count==5
             print("PASS firewall: public, missing, UAC cancellation, retry, verified, manual check, skip")
+            app.ip = None
+            host = app.panel.host
+            old = host.code
+            app.connection.invoke()
+            assert app.expanded
+            with patch("bridge.PRIVATE",desktop.PRIVATE):
+                def move_to(ip):
+                    with patch("desktop.lan_ip",return_value=ipaddress.ip_address(ip)):
+                        with patch("desktop.address_assigned",return_value=False):
+                            assert not app.check_address(force=True)
+                        assert not app.listening and not app.expanded and app.matrix is None
+                        wait_for(lambda:app.listening)
+                    assert host.server_address[0]==ip and check.call_args.args[0]==ip
+                move_to("127.0.0.2")
+                assert app.expanded and host.code!=old and host.payload.split("|")[1]=="127.0.0.2"
+                context=ssl.create_default_context(cadata=host.cert.public_bytes(serialization.Encoding.PEM).decode())
+                def pair(code):
+                    conn=http.client.HTTPSConnection(*host.server_address,context=context,timeout=3)
+                    try:
+                        conn.request("POST","/pair","{}",{"Authorization":"Bearer "+code})
+                        response=conn.getresponse()
+                        return response.status,json.loads(response.read())
+                    finally:
+                        conn.close()
+                assert pair(old)[0]==401
+                status,data=pair(host.code)
+                assert status==200
+                identity,receipts,port=host.identity,host.receipts,host.server_port
+                move_to("127.0.0.1")
+                assert host.token==data["token"] and host.identity is identity and host.receipts is receipts
+                assert host.server_port==port and not app.expanded
+                with patch.object(host,"relay") as relay:
+                    relay.phone=None
+                    response=host.dispatch("/status","Bearer "+data["token"],{},relay=host.relay)
+                    assert response["lan"]=="127.0.0.1"
+                print("PASS network change: QR replaced, stale code refused, HTTPS pairing and grant retained")
         finally:
             app.quit()
 

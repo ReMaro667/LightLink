@@ -61,6 +61,67 @@ class Local(unittest.TestCase):
         self.host.expiry = 0
         self.post("pair",401)
 
+    def test_desktop_question_read_only_and_single_use(self):
+        tid = str(uuid.uuid4())
+        turn = dict(id="desktop-turn",status="interrupted",items=[
+            dict(type="userMessage",content=[dict(type="text",text="pick color")]),
+            dict(type="agentMessage",id="call-1",delivery="async",text="choose",
+                 questions=[dict(title="Color?",options=["red","blue"])])])
+        self.bridge.history=lambda key:dict(turns=[turn])
+        self.token=self.post("pair")["token"]
+        key=self.post("status")["projects"][0]["id"]
+        target=dict(projectId=key,id=tid)
+        read=self.post("read",**target,version="")
+        question=read["desktopQuestion"]
+        self.assertNotIn("anchor",question)
+        self.assertFalse(self.bridge.gate.writable)
+        request=dict(**target,questionId=question["id"],choices=[1])
+        def select(card,choices):
+            self.assertEqual(choices,[1])
+            answer=dict(questionItemId=json.dumps(["request_user_input_async","call-1",0]),
+                        question="Color?",answer="blue")
+            text="<send_user_message_question_reply>\n"+json.dumps([answer])+"\n</send_user_message_question_reply>"
+            turn["items"].append(dict(type="userMessage",content=[dict(type="text",text=text)]))
+            return "sent"
+        with patch("desktop_questions.run_card",side_effect=select) as click:
+            self.post("answer",409,**dict(request,questionId="stale"))
+            for invalid in ([False],[],[1,0],[-1],[2],["blue"]):
+                self.post("answer",400,**dict(request,choices=invalid))
+            self.host.projects.set_visible(key,False)
+            self.post("answer",403,**request)
+            self.host.projects.set_visible(key,True)
+            click.assert_not_called()
+            self.assertTrue(self.post("answer",**request)["ok"])
+            self.post("answer",409,**request)
+            click.assert_called_once()
+        after=self.post("read",**target,version=read["version"])
+        self.assertNotIn("desktopQuestion",after)
+        self.assertEqual(after["messages"][-1]["text"],"Color?\nblue")
+
+    def test_desktop_question_fails_closed(self):
+        tid=str(uuid.uuid4())
+        self.token=self.post("pair")["token"]
+        key=self.post("status")["projects"][0]["id"]
+        target=dict(projectId=key,id=tid)
+        q=dict(title="Pick",options=["A","B"])
+        turn=dict(id="a",status="inProgress",items=[
+            dict(type="userMessage",content=[dict(text="test")]),
+            dict(type="agentMessage",id="b",text="Pick",delivery="async",questions=[q])])
+        self.bridge.history=lambda _:dict(turns=[turn])
+        req=dict(**target,questionId=self.post("read",**target)["desktopQuestion"]["id"],choices=[0])
+        with patch("desktop_questions.run_card",return_value="mismatch") as click:
+            q["options"].reverse()
+            self.post("answer",409,**req)
+            click.assert_not_called()
+            q["options"].reverse()
+            self.post("answer",409,**req)
+            click.return_value="unknown"
+            self.post("answer",409,**req)
+            self.post("answer",409,**req)
+            self.assertEqual(click.call_count,2)
+            turn.update(id="new",status="completed")
+            self.assertNotIn("desktopQuestion",self.post("read",**target))
+
     def test_projects(self):
         self.post("status",401)
         self.token=self.post("pair")["token"]

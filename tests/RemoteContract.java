@@ -75,6 +75,13 @@ public class RemoteContract {
         check(link.post("approval",decision).getBoolean("ok"),"approve once");
         try{link.post("approval",decision);throw new AssertionError("approval replay");}
         catch(Link.Rejected error){check(error.status==409,"stale approval");}
+        JSONObject question=link.post("read",new JSONObject().put("projectId",key).put("id",tid)).getJSONObject("desktopQuestion");
+        JSONObject reply=new JSONObject().put("projectId",key).put("id",tid)
+            .put("questionId",question.getString("id")).put("choices",new org.json.JSONArray().put(1));
+        check(link.post("answer",reply).getBoolean("ok"),"desktop answer");
+        try{link.post("answer",reply);throw new AssertionError("desktop reply replay");}
+        catch(Link.Rejected error){check(error.status==409,"stale desktop question");}
+        System.out.println("PASS desktop question relay and replay rejection");
         link.endpoint=old;
         Field probe=Link.class.getDeclaredField("probeAt");
         probe.setAccessible(true);

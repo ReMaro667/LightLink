@@ -37,7 +37,7 @@ for sign,color in [(1,"white"),(-1,"#92f8cb")]:
 im.save(Path(".tools/windows/LightLink.ico"),sizes=[(s,s) for s in (16,24,32,48,64,128,256)])
 '@ | & $builder -
 if ($LASTEXITCODE) { throw "Icon generation failed" }
-$extra = @('--add-data', "$work\LightLink.ico;.")
+$extra = @('--add-data', "$work\LightLink.ico;.", '--add-data', "$PWD\question_card.ps1;.")
 # Codex's bundled Python has a patched ssl.py that always reads this file.
 $rejected = & $builder -c 'import ssl, pathlib; print(pathlib.Path(ssl.__file__).with_name("codex-rejected-cas.pem"))'
 if (Test-Path -LiteralPath $rejected) {

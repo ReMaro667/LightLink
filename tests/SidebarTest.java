@@ -132,6 +132,31 @@ public class SidebarTest {
         }
         return null;
     }
+    @Test public void desktopQuestionIsExplicitAndWorksInReadOnlyProjects()throws Exception{
+        s.hide();settle();
+        JSONObject q=new JSONObject().put("title","请选择颜色").put("options",new JSONArray().put("蓝色").put("橙色"));
+        JSONObject q2=new JSONObject().put("title","请选择大小").put("options",new JSONArray().put("小号").put("大号"));
+        JSONObject request=new JSONObject().put("id","card").put("threadId","1")
+            .put("questions",new JSONArray().put(q).put(q2));
+        JSONObject result=new JSONObject().put("messages",new JSONArray()).put("desktopQuestion",request);
+        a.showChat(result);settle();
+        assertFalse(a.writable());assertTrue(a.review.isShown());
+        a.review.performClick();settle();
+        View content=a.sheet.getWindow().getDecorView();
+        TextView submit=findText(content,"提交到电脑");
+        RadioButton blue=(RadioButton)findText(content,"蓝色");
+        assertFalse(blue.isChecked());assertFalse(submit.isEnabled());
+        blue.performClick();assertTrue(blue.isChecked());assertFalse(submit.isEnabled());
+        findText(content,"橙色").performClick();assertFalse(blue.isChecked());
+        findText(content,"大号").performClick();assertTrue(submit.isEnabled());
+        a.showChat(result);settle();assertNotNull(a.sheet);assertTrue(submit.isEnabled());
+        a.decide(request,true);assertFalse(a.deciding);
+        result.remove("desktopQuestion");a.showChat(result);settle();
+        assertNull(a.sheet);assertFalse(a.review.isShown());
+        submit.performClick();assertFalse(a.deciding);
+        assertEquals("原来的草稿",a.draft.getText().toString());
+    }
+
     @Test public void approvalShowsLiteralCommandAndExpiresOnChange()throws Exception{
         a.computers=a.computers.remember("a","1");s.hide();settle();
         a.projects.get("a").put("writable",true);

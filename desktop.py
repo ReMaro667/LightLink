@@ -1,10 +1,12 @@
 """LightLink desktop client. All Tk operations stay on the main thread."""
 import ctypes
+import errno
 import logging
 import queue
 import socket
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from pathlib import Path
@@ -25,6 +27,17 @@ BG = "#f6f5f0"
 LINE = "#e9e7e3"
 WHITE = "#fffefa"
 log = logging.getLogger("lightlink")
+
+
+def address_assigned(ip):
+    """A local bind checks the address without listening or contacting another host."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind((ip, 0))
+    except OSError as exc:
+        # Port exhaustion or a transient permission error does not prove a network change.
+        return exc.errno not in (errno.EADDRNOTAVAIL, 10049)
+    return True
 
 
 def qr_image(matrix, width):
@@ -118,6 +131,10 @@ class Window:
         self.ready = queue.SimpleQueue()
         self.panel = None
         self.listening = False
+        self.next_address_check = 0
+        self.network_lost = False
+        self.finding_ip = False
+        self.reopen_code = False
         self.firewall_result = None
         self.checking_firewall = False
         self.tick_timer = None
@@ -163,7 +180,7 @@ class Window:
             tab.config(anchor="w",font=self.font(15,True),pady=u(11),compound="left",text="  "+title)
             tab.pack(fill="x",padx=u(14),pady=u(4))
             self.tabs.append(tab)
-        self.text(sidebar,"按项目授权    ·    v0.12",12,MUTED).pack(side="bottom",anchor="w",padx=u(23),pady=u(21))
+        self.text(sidebar,"按项目授权    ·    v0.13",12,MUTED).pack(side="bottom",anchor="w",padx=u(23),pady=u(21))
         self.body=tk.Frame(root,bg=WHITE)
         self.body.pack(fill="both",expand=True)
         footer = tk.Frame(self.body,bg=WHITE)
@@ -350,6 +367,9 @@ class Window:
             self.start()
             return
         state=self.panel.state()
+        if not state["paired"] and not self.check_address(force=True):
+            self.reopen_code = True
+            return
         if state["paired"] or not state["qr"]:
             self.renew_code()
         else:
@@ -457,8 +477,61 @@ class Window:
                 self.ready.put(exc)
         threading.Thread(target=worker,daemon=True).start()
 
+    def check_address(self, force=False):
+        if self.ip is not None or not self.check_on_start:
+            return True
+        now = time.monotonic()
+        if self.finding_ip or (not force and now < self.next_address_check):
+            return not self.network_lost
+        self.next_address_check = now + 3
+        host = self.panel.host
+        if not self.network_lost:
+            if address_assigned(host.server_address[0]):
+                return True
+            self.network_lost = True
+            log.warning("原局域网地址 %s 已失效，正在重新查找网卡",host.server_address[0])
+            self.reopen_code = self.expanded
+            self.expand_code(False)
+            self.matrix = None
+            self.notice.pack_forget()
+            self.firewall_result = None
+            self.firewall_link.config(text="重新连接中…",state="disabled")
+            self.endpoint.config(text="等待可用的局域网地址")
+            if self.listening:
+                host.shutdown()
+                self.listening = False
+            host.socket.close()
+        if not self.checking_firewall:
+            self.finding_ip = True
+            def worker():
+                try:
+                    ip = lan_ip()
+                except OSError:
+                    ip = None
+                self.ready.put(("address",ip))
+            threading.Thread(target=worker,daemon=True).start()
+        return False
+
+    def change_address(self, ip):
+        self.finding_ip = False
+        self.next_address_check = time.monotonic() + 3
+        if not ip or not any(ip in subnet for subnet in PRIVATE):
+            return
+        host = self.panel.host
+        original = host.server_address[0]
+        try:
+            host.rebind(ip)
+        except OSError as exc:
+            log.warning("无法绑定新地址，稍后重试 · %s",exc)
+            return
+        self.network_lost = False
+        log.info("局域网地址已更新 · %s → %s",original,ip)
+        if host.token and not host.relay and original != str(ip):
+            log.warning("配对仍保留。如果手机仍使用原地址且未启用远程连接，可能需要重新扫码")
+        self.check_firewall()
+
     def listen(self):
-        if self.listening:
+        if self.listening or not self.check_address(force=True):
             return
         host = self.panel.host
         if self.check_on_start:
@@ -476,7 +549,7 @@ class Window:
         log.info("局域网服务已启动 · %s",endpoint)
 
     def check_firewall(self, consent=None):
-        if self.checking_firewall or not self.panel or self.ending:
+        if self.checking_firewall or not self.panel or self.ending or not self.check_address(force=True):
             return
         self.checking_firewall = True
         self.firewall_link.config(text="正在检查…",state="disabled")
@@ -512,6 +585,8 @@ class Window:
 
     def show_firewall(self, result):
         self.checking_firewall = False
+        if not self.check_address(force=True):
+            return
         self.firewall_result = result
         state = result.state
         messages = {
@@ -558,6 +633,8 @@ class Window:
                 self.starting=False
                 if isinstance(item,firewall.Check):
                     self.show_firewall(item)
+                elif isinstance(item,tuple) and item[0]=="address":
+                    self.change_address(item[1])
                 elif isinstance(item,Exception):
                     log.error("服务启动失败 · %s",item)
                     self.badge.config(text="服务未启动",fg="#a23c26")
@@ -576,6 +653,7 @@ class Window:
                     else:
                         self.listen()
             if self.panel:
+                self.check_address()
                 self.update_panel()
             self.drain()
         finally:
@@ -595,6 +673,11 @@ class Window:
         relay=self.panel.host.relay
         self.remote_button.config(text="远程连接 · "+(relay.status if relay else "未启用"))
         self.remote.refresh()
+        if self.network_lost and not state["paired"]:
+            self.badge.config(text="正在重新连接局域网",fg=MUTED)
+            self.desc.config(text="电脑地址已变化，连接恢复后自动更新配对码")
+            self.connection.config(text="显示配对码",state="disabled")
+            return
         if not self.listening and not state["paired"]:
             self.badge.config(text="正在启动" if self.checking_firewall else "等待局域网授权")
             note = "点「允许连接」后，请确认系统授权"
@@ -612,13 +695,20 @@ class Window:
         color={"online":"#0caa75","background":"#db9724","idle":MUTED,"waiting":ACCENT}[presence]
         if self.matrix is not state["qr"]:
             self.matrix=state["qr"]
-            self.expand_code(self.expanded and bool(self.matrix))
+            self.expand_code((self.expanded or self.reopen_code) and bool(self.matrix))
+            self.reopen_code = False
         if state["paired"]:
             age=state["age"]
             elapsed="等待重连" if age is None else "刚刚" if age<5 else f"{age} 秒前" if age<60 else f"{age//60} 分钟前"
             note={"online":"已通过远程连接" if state["remote"] else "已通过局域网连接","background":"返回前台自动检查连接",
                   "idle":"手机可能已熄屏或离线"}[presence]
             detail="已恢复配对，等待手机自动重连" if age is None else f"{note}  ·  上次联系 {elapsed}"
+            host=self.panel.host
+            if self.network_lost and not state["remote"]:
+                detail="正在查找新的局域网地址，已有配对已保留"
+            elif (presence=="idle" and not relay and host.record and host.record.get("address")
+                  and host.record["address"]!=host.server_address[0]):
+                detail="电脑地址已变化，若手机仍离线请重新扫码"
             action="解除配对"
         elif self.matrix:
             left=state["remaining"]

@@ -136,7 +136,7 @@ class Relay(threading.Thread):
                 return
             try:
                 route, data = req["route"], req["data"]
-                if route not in ("/status","/inbox","/list","/read","/send","/approval") or not isinstance(data,dict):
+                if route not in ("/status","/inbox","/list","/read","/send","/approval","/answer") or not isinstance(data,dict):
                     raise Problem(400,"请求无效")
                 if route == "/send" and "requestId" not in data:
                     raise Problem(400,"缺少消息编号")
