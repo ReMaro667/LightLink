@@ -1,5 +1,6 @@
 package local.lightlink;
 
+import android.app.AlertDialog;
 import android.os.Looper;
 import android.text.Spanned;
 import android.text.style.*;
@@ -23,6 +24,8 @@ public class SidebarTest {
     Sidebar s;
     void settle(){shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(350));}
     @Before public void setUp()throws Exception{
+        // Config.NONE skips the app manifest, including the system back opt-in.
+        org.robolectric.shadows.ShadowApplication.setEnableOnBackInvokedCallback(true);
         a=Robolectric.buildActivity(Main.class).setup().get();
         a.visible=false;
         a.link=new Link("LC1|192.168.1.10|1234|"+"a".repeat(64)+"|"+"x".repeat(43));
@@ -72,6 +75,50 @@ public class SidebarTest {
         assertSame(s,a.sidebar);assertNull(a.sheet);
         a.back();settle();a.back();settle();
         assertFalse(s.opened);assertEquals("原来的草稿",a.draft.getText().toString());
+        assertNull(a.sheet);assertFalse(a.isFinishing());
+    }
+    @Test public void backConfirmsExitWithoutStoppingTheComputer()throws Exception{
+        s.hide();settle();
+        a.showChat(new JSONObject().put("messages",new JSONArray()).put("busy",true).put("stopId","active"));
+        Link link=a.link;
+        a.onBackPressed();settle();
+        AlertDialog prompt=(AlertDialog)a.sheet;
+        assertTrue(prompt.isShowing());
+        assertEquals("是否退出并关闭轻连？",shadowOf(prompt).getTitle().toString());
+        assertTrue(shadowOf(prompt).getMessage().toString().contains("电脑已接收的任务会继续执行"));
+        prompt.getButton(AlertDialog.BUTTON_NEGATIVE).performClick();settle();
+        assertFalse(a.isFinishing());assertNull(a.sheet);
+        assertEquals("原来的草稿",a.draft.getText().toString());
+        assertSame(link,a.link);assertTrue(a.stop.isEnabled());assertFalse(a.net.isShutdown());
+        a.onBackPressed();settle();
+        ((AlertDialog)a.sheet).getButton(AlertDialog.BUTTON_POSITIVE).performClick();settle();
+        assertTrue(a.isFinishing());assertFalse(a.visible);
+        assertNull(a.link);assertFalse(a.stopping);
+        assertTrue(a.net.isShutdown()&&a.heartbeat.isShutdown()&&a.attachments.io.isShutdown());
+        assertNotNull(a.computers.active());
+        a.onPause(); // Finishing must not queue a background ping on the closed executor.
+    }
+    @Test public void backFoldsQuestionBeforeExitAndAllowsCancelling()throws Exception{
+        s.hide();settle();
+        a.showChat(phoneQuestion());
+        a.onBackPressed();settle();
+        assertTrue(a.questionCard.collapsed);assertNull(a.sheet);
+        a.onBackPressed();settle();
+        assertTrue(a.sheet.isShowing());
+        a.sheet.cancel();settle();
+        assertNull(a.sheet);assertFalse(a.isFinishing());assertTrue(a.questionCard.collapsed);
+    }
+    @Test public void listAndWelcomeAlsoConfirmExit(){
+        s.hide();a.home();settle();
+        a.getWindow().getDecorView().getViewRootImpl().getOnBackInvokedDispatcher()
+            .getTopCallback().onBackInvoked();settle();
+        assertTrue(a.sheet instanceof AlertDialog);
+        a.sheet.cancel();settle();
+        a.welcome();settle();
+        a.onBackPressed();settle();
+        assertTrue(a.sheet instanceof AlertDialog);assertFalse(a.isFinishing());
+        ((AlertDialog)a.sheet).getButton(AlertDialog.BUTTON_POSITIVE).performClick();settle();
+        assertTrue(a.isFinishing());
     }
     @Test public void createFromScopeAndRestoreDraft(){
         s.expand(Sidebar.Fold.PROJECTS);s.pick("b");settle();

@@ -201,6 +201,10 @@ public final class Main extends Activity {
     }
     public void onCreate(Bundle b){
         super.onCreate(b);palette();
+        if(Build.VERSION.SDK_INT>=33){
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,this::back);
+        }
         loadComputers(b);
     }
     void loadComputers(Bundle b){
@@ -1257,13 +1261,23 @@ public final class Main extends Activity {
         paintStatus();refresh();sidebar.refresh(true);
     }
     void back(){
+        if(isFinishing()||isDestroyed())return;
+        if(sheet!=null&&sheet.isShowing()){sheet.cancel();return;}
         if(sidebar!=null&&sidebar.opened){sidebar.back();return;}
         if(questionCard!=null&&!questionCard.collapsed){questionCard.fold(true);return;}
-        if(connectedPage()){rememberPosition();moveTaskToBack(true);}
-        else if(screen.equals("scan"))cancelScan();
-        else if(!screen.equals("pair"))finish();
+        if(screen.equals("scan")){cancelScan();return;}
+        AlertDialog.Builder prompt=dialog().setTitle("是否退出并关闭轻连？")
+            .setNegativeButton("取消",null)
+            .setPositiveButton("退出",(d,i)->{
+                closeClient();
+                finishAndRemoveTask();
+            })
+            .setOnDismissListener(d->{if(sheet==d)sheet=null;});
+        if(connectedPage())prompt.setMessage("未发送的草稿不会保留。电脑已接收的任务会继续执行。");
+        else if(screen.equals("pair"))prompt.setMessage("配对尚未完成，退出后可能需要重新配对。");
+        sheet=prompt.show();
     }
-    public void onBackPressed(){back();}
+    @Override public void onBackPressed(){back();}
     protected void onResume(){
         super.onResume();visible=true;startCam();
         if(connectedPage()){
@@ -1273,7 +1287,7 @@ public final class Main extends Activity {
     }
     protected void onPause(){
         visible=false;ui.removeCallbacks(inboxTick);ui.removeCallbacks(refresh);ui.removeCallbacks(ping);stopCam();
-        if(connectedPage()&&online()){
+        if(!isFinishing()&&connectedPage()&&online()){
             Link current=link;
             heartbeat.execute(()->{
                 try{current.post("status",new JSONObject().put("background",true));}
@@ -1282,5 +1296,12 @@ public final class Main extends Activity {
         }
         super.onPause();
     }
-    protected void onDestroy(){closeSheet();generation++;link=null;ui.removeCallbacksAndMessages(null);net.shutdownNow();heartbeat.shutdownNow();attachments.io.shutdownNow();super.onDestroy();}
+    void closeClient(){
+        visible=false;generation++;link=null;state=Connection.OFFLINE;
+        ui.removeCallbacksAndMessages(null);
+        net.shutdownNow();heartbeat.shutdownNow();attachments.io.shutdownNow();
+    }
+    protected void onDestroy(){
+        closeSheet();closeClient();super.onDestroy();
+    }
 }
