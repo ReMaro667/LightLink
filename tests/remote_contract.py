@@ -143,14 +143,17 @@ def run(tmp, stack, setup_path=None):
     original_dispatch=host.dispatch
     heartbeats=[]
     def observe(route,auth,payload,*,relay=None):
+        result=original_dispatch(route,auth,payload,relay=relay)
         if route=="/status":
-            heartbeats.append((relay is not None, payload.get("background") is True, payload.get("directRelay") is True))
-        return original_dispatch(route,auth,payload,relay=relay)
+            assert payload.get("directRelay") is True
+            heartbeats.append((relay is not None,host.dashboard_state()["presence"]))
+        return result
     stack.enter_context(patch.object(host, "dispatch", side_effect=observe))
     subprocess.run([jdk/"java.exe","-Dhttp.keepAlive=false","-cp",r".tools\json-test.jar;.tools\wire","local.lightlink.RemoteContract"],
                    input=json.dumps(data)+"\n",text=True,encoding="utf-8",timeout=45,check=True)
-    assert heartbeats==[(False,False,True),(True,False,True),(True,False,True),(True,True,True),(False,False,True)],heartbeats
-    print("PASS directRelay flag on LAN, fallback, remote heartbeat, background and recovery")
+    assert heartbeats==[(False,"online"),(True,"online"),(True,"online"),(True,"background"),
+                        (True,"offline"),(False,"online")],heartbeats
+    print("PASS directRelay flag on LAN, fallback, remote heartbeat, background, exit and recovery")
     assert item.start.call_count==3 and len(list(tmp.glob("LightLink-*/报告.dat")))==2
     item.start.assert_called_with(None,"mobile relay test")
     assert answered==[True],answered

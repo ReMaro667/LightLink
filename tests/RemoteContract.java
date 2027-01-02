@@ -145,11 +145,12 @@ public class RemoteContract {
         catch(Link.Rejected error){check(error.status==409,"stale stop");}
         check(link.post("read",new JSONObject().put("projectId",key).put("id",tid)).getBoolean("stopping"),"stopping");
         System.out.println("PASS remote stop and replay rejection");
+        link.notifyOffline(Link.nextPresence());
         link.endpoint=old;
         Field probe=Link.class.getDeclaredField("probeAt");
         probe.setAccessible(true);
         probe.setLong(link,0);
-        link.post("status",new JSONObject());
+        link.post("status",new JSONObject().put("presenceSeq",Link.nextPresence()));
         check(!link.away,"LAN recovery");
         System.out.println("PASS JVM -> HTTPS relay -> WSS PC, send/read/dedup, LAN recovery");
     }

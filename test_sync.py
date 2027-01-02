@@ -433,7 +433,9 @@ class SyncTests(unittest.TestCase):
             self.assertEqual(live["messages"][-1]["text"],"partial")
             self.post("status",background=True)
             self.host.last_seen=time.monotonic()-120
-            self.assertEqual(self.host.dashboard_state()["presence"],"idle")
+            self.assertEqual(self.host.dashboard_state()["presence"],"offline")
+            self.post("status",offline=True)
+            self.assertEqual(self.host.dashboard_state()["presence"],"offline")
             self.assertEqual(b.busy,tid)
             self.assertFalse(b.released.is_set())
             writer.send.assert_not_called()

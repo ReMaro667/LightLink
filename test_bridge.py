@@ -176,7 +176,7 @@ class Local(unittest.TestCase):
             self.post("status")
             self.assertEqual(panel.state()["presence"],"online")
             self.host.last_seen-=20
-            self.assertEqual(panel.state()["presence"],"idle")
+            self.assertEqual(panel.state()["presence"],"offline")
             self.post("remove",404,id=status["projects"][1]["id"])
             panel.renew()
             self.assertEqual(panel.state()["presence"],"waiting")
@@ -184,6 +184,26 @@ class Local(unittest.TestCase):
             self.assertIn(d,Dashboard(self.host,history=history).state()["recent"])
             panel.add(d)
             self.assertEqual(len(panel.state()["projects"]),2)
+
+    def test_phone_exit_and_reopen(self):
+        self.post("status",401,offline=True)
+        self.token=self.post("pair")["token"]
+        self.post("status",presenceSeq=1,background=True)
+        self.assertEqual(self.host.dashboard_state()["presence"],"background")
+        self.post("status",presenceSeq=3,offline=True)
+        seen=self.host.last_seen
+        self.post("status",presenceSeq=2)
+        self.post("status",presenceSeq=1,background=True)
+        self.post("read",400,id="bad")
+        self.assertEqual(self.host.last_seen,seen)
+        self.assertEqual(self.host.dashboard_state()["presence"],"offline")
+        self.assertTrue(self.host.dashboard_state()["paired"])
+        self.post("status",presenceSeq=4)
+        self.post("status",presenceSeq=3,offline=True)
+        self.assertEqual(self.host.dashboard_state()["presence"],"online")
+        self.host.last_seen-=61
+        self.post("status",presenceSeq=1)
+        self.assertEqual(self.host.dashboard_state()["presence"],"online")
 
     def test_project_label(self):
         with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,{"CODEX_HOME":d}):

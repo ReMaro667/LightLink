@@ -142,7 +142,10 @@ public final class MobileContract {
         String raw=input.readLine();
         String token=new Link(raw).post("pair",new JSONObject()).getString("token");
         Link client=new Link(raw.substring(0,raw.lastIndexOf('|')+1)+token);
-        JSONObject state=client.post("status",new JSONObject());
+        client.notifyOffline(Link.nextPresence());
+        System.out.println("PASS offline over LAN");
+        input.readLine();
+        JSONObject state=client.post("status",new JSONObject().put("presenceSeq",Link.nextPresence()));
         check(state.optInt("syncVersion")>=1,"missing sync flag");
         JSONArray projects=state.getJSONArray("projects");
         List<String> ids=new ArrayList<>();

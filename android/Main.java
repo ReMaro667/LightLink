@@ -51,6 +51,8 @@ public final class Main extends Activity {
     }
     ExecutorService net=Executors.newSingleThreadExecutor();
     ExecutorService heartbeat=Executors.newSingleThreadExecutor();
+    Executor exitNotice=job->new Thread(job,"LightLink-exit").start();
+    boolean exiting;
     final Handler ui=new Handler(Looper.getMainLooper());
     final DraftBook drafts=new DraftBook();
     final Attachments attachments=new Attachments(this);
@@ -767,10 +769,11 @@ public final class Main extends Activity {
         checking=true;
         Link current=link;
         String checkKey=draftKey(),checkProject=project;
+        long seq=Link.nextPresence();
         DraftBook.Pending pending=screen.equals("chat")&&!sending?drafts.pending(checkKey):null;
         heartbeat.execute(()->{
             try{
-                JSONObject req=new JSONObject();
+                JSONObject req=new JSONObject().put("presenceSeq",seq);
                 if(pending!=null)req.put("requestId",pending.id).put("projectId",checkProject);
                 JSONObject data=current.post("status",req);
                 String device=data.getString("device");
@@ -1261,25 +1264,47 @@ public final class Main extends Activity {
         paintStatus();refresh();sidebar.refresh(true);
     }
     void back(){
-        if(isFinishing()||isDestroyed())return;
+        if(exiting||isFinishing()||isDestroyed())return;
         if(sheet!=null&&sheet.isShowing()){sheet.cancel();return;}
         if(sidebar!=null&&sidebar.opened){sidebar.back();return;}
         if(questionCard!=null&&!questionCard.collapsed){questionCard.fold(true);return;}
         if(screen.equals("scan")){cancelScan();return;}
         AlertDialog.Builder prompt=dialog().setTitle("是否退出并关闭轻连？")
             .setNegativeButton("取消",null)
-            .setPositiveButton("退出",(d,i)->{
-                closeClient();
-                finishAndRemoveTask();
-            })
+            .setPositiveButton("退出",(d,i)->exitApp())
             .setOnDismissListener(d->{if(sheet==d)sheet=null;});
         if(connectedPage())prompt.setMessage("未发送的草稿不会保留。电脑已接收的任务会继续执行。");
         else if(screen.equals("pair"))prompt.setMessage("配对尚未完成，退出后可能需要重新配对。");
         sheet=prompt.show();
     }
+    void exitApp(){
+        if(exiting)return;
+        exiting=true;
+        Link current=connectedPage()?link:null;
+        closeClient();
+        if(current==null){finishAndRemoveTask();return;}
+        // Give the final status a short chance to arrive before Android freezes the process.
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
+        Runnable finish=()->{if(!isFinishing()&&!isDestroyed())finishAndRemoveTask();};
+        ui.postDelayed(finish,1200);
+        notifyExit(current,finish);
+    }
+    void notifyExit(Link current,Runnable finish){
+        long seq=Link.nextPresence();
+        exitNotice.execute(()->{
+            try{current.notifyOffline(seq);}
+            catch(Exception ignored){/* The desktop also expires missed heartbeats. */}
+            if(finish!=null){
+                ui.removeCallbacks(finish);
+                ui.post(finish);
+            }
+        });
+    }
     @Override public void onBackPressed(){back();}
     protected void onResume(){
-        super.onResume();visible=true;startCam();
+        super.onResume();
+        if(exiting)return;
+        visible=true;startCam();
         if(connectedPage()){
             if(online())state=Connection.CHECKING;
             paintStatus();ping();
@@ -1289,8 +1314,9 @@ public final class Main extends Activity {
         visible=false;ui.removeCallbacks(inboxTick);ui.removeCallbacks(refresh);ui.removeCallbacks(ping);stopCam();
         if(!isFinishing()&&connectedPage()&&online()){
             Link current=link;
+            long seq=Link.nextPresence();
             heartbeat.execute(()->{
-                try{current.post("status",new JSONObject().put("background",true));}
+                try{current.post("status",new JSONObject().put("background",true).put("presenceSeq",seq));}
                 catch(Exception ignored){/* Android may suspend networking on screen lock. */}
             });
         }
@@ -1302,6 +1328,7 @@ public final class Main extends Activity {
         net.shutdownNow();heartbeat.shutdownNow();attachments.io.shutdownNow();
     }
     protected void onDestroy(){
+        if(isFinishing()&&connectedPage()&&link!=null)notifyExit(link,null);
         closeSheet();closeClient();super.onDestroy();
     }
 }

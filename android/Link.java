@@ -18,6 +18,16 @@ import java.util.function.BooleanSupplier;
 import java.util.concurrent.CancellationException;
 
 final class Link {
+    private static long lastPresence;
+    // Allocate on the UI thread before scheduling network work, including across reconnects.
+    static synchronized long nextPresence(){
+        return lastPresence=Math.max(lastPresence+1,System.currentTimeMillis());
+    }
+
+    void notifyOffline(long seq)throws Exception{
+        post("status",new JSONObject().put("offline",true).put("presenceSeq",seq));
+    }
+
     volatile String endpoint;
     volatile Remote remote;
     volatile boolean away;
@@ -88,8 +98,9 @@ final class Link {
         // The desktop checks this capability on every status, including relay-only
         // heartbeats that skip the periodic LAN probe.
         data.put("directRelay",true);
+        boolean leaving=data.optBoolean("offline");
         long start=System.nanoTime();
-        if((!away || active==null || start>=probeAt)&&!endpoint.startsWith("https://127.0.0.1:")){
+        if((!away || active==null || (!leaving&&start>=probeAt))&&!endpoint.startsWith("https://127.0.0.1:")){
             JSONObject status=null;
             try{
                 status=local(method,data);
@@ -99,6 +110,7 @@ final class Link {
                 probeAt=System.nanoTime()+30000000000L;
             }
             if(status!=null){
+                if(leaving)return status;
                 away=false;
                 latency=(System.nanoTime()-start)/1000000L;
                 JSONObject config=status.optJSONObject("remote");
@@ -141,8 +153,9 @@ final class Link {
         });
         conn.setInstanceFollowRedirects(false);
         boolean ping=method.equals("status");
-        conn.setConnectTimeout(ping?(remote==null?2500:1400):6000);
-        conn.setReadTimeout(ping?3000:50000);
+        boolean leaving=ping&&data.optBoolean("offline");
+        conn.setConnectTimeout(leaving?500:ping?(remote==null?2500:1400):6000);
+        conn.setReadTimeout(leaving?800:ping?3000:50000);
         conn.setRequestMethod("POST");
         conn.setRequestProperty("Authorization","Bearer "+token);
         conn.setRequestProperty("Content-Type","application/json");

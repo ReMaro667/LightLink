@@ -61,7 +61,11 @@ def run(java):
                 read("drafts")
                 read("computers")
                 send(host.payload)
+                read("offline")
+                assert host.dashboard_state()["presence"]=="offline"
+                send()
                 read("sync")
+                assert host.dashboard_state()["presence"]=="online"
                 read("receipt")
                 registry.items[keys[0]].start.assert_called_once_with(None,"offline-test")
                 registry.set_visible(keys[0],False)

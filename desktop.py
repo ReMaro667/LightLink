@@ -181,7 +181,7 @@ class Window:
             tab.config(anchor="w",font=self.font(15,True),pady=u(11),compound="left",text="  "+title)
             tab.pack(fill="x",padx=u(14),pady=u(4))
             self.tabs.append(tab)
-        self.text(sidebar,"共享项目    ·    v0.20",12,MUTED).pack(side="bottom",anchor="w",padx=u(23),pady=u(21))
+        self.text(sidebar,"共享项目    ·    v0.21",12,MUTED).pack(side="bottom",anchor="w",padx=u(23),pady=u(21))
         self.body=tk.Frame(root,bg=WHITE)
         self.body.pack(fill="both",expand=True)
         footer = tk.Frame(self.body,bg=WHITE)
@@ -702,12 +702,13 @@ class Window:
             self.connection.config(text="显示配对码",state="disabled")
             return
         presence=state["presence"]
-        labels={"online":"手机在线","waiting":"等待配对","background":"手机在后台","idle":"已配对 · 暂无活动"}
+        labels={"online":"手机在线","waiting":"等待配对","background":"手机在后台",
+                "offline":"手机已离线","idle":"已配对 · 暂无活动"}
         if self.presence!=presence:
             self.presence=presence
             log.info(labels[presence])
         title=labels[presence]
-        color={"online":"#0caa75","background":"#db9724","idle":MUTED,"waiting":ACCENT}[presence]
+        color={"online":"#0caa75","background":"#db9724","idle":MUTED,"offline":MUTED,"waiting":ACCENT}[presence]
         if self.matrix is not state["qr"]:
             self.matrix=state["qr"]
             self.expand_code((self.expanded or self.reopen_code) and bool(self.matrix))
@@ -717,12 +718,12 @@ class Window:
             age=state["age"]
             elapsed="等待重连" if age is None else "刚刚" if age<5 else f"{age} 秒前" if age<60 else f"{age//60} 分钟前"
             note={"online":"已通过远程连接" if state["remote"] else "已通过局域网连接","background":"返回前台自动检查连接",
-                  "idle":"手机可能已熄屏或离线"}[presence]
+                  "offline":"已保留配对，等待重连","idle":"手机可能已熄屏或离线"}[presence]
             detail="已恢复配对，等待手机自动重连" if age is None else f"{note}  ·  上次联系 {elapsed}"
             host=self.panel.host
             if self.network_lost and not state["remote"]:
                 detail="正在查找新的局域网地址，已有配对已保留"
-            elif (presence=="idle" and not relay and host.record and host.record.get("address")
+            elif (presence in ("idle","offline") and not relay and host.record and host.record.get("address")
                   and host.record["address"]!=host.server_address[0]):
                 detail="电脑地址已变化，若手机仍离线请重新扫码"
             action="解除配对"

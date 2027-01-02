@@ -808,7 +808,8 @@ class SecureHost(ThreadingHTTPServer):
         self.record = None
         self.receipts = Receipts()
         self.last_seen = None
-        self.background = self.via_remote = False
+        self.background = self.offline = self.via_remote = False
+        self.presence_seq = 0
         self.old_phone_warned = False
         self.default = None
         self.payload = "|".join(["LC1", self.server_address[0], str(self.server_port),
@@ -884,6 +885,8 @@ class SecureHost(ThreadingHTTPServer):
                 result["token"] = self.token
             relay.invitation = None
             self.via_remote = True
+            self.background = self.offline = False
+            self.presence_seq = 0
             self.last_seen = time.monotonic()
             log.info("手机已通过密钥连接远程中转")
             return result
@@ -927,8 +930,9 @@ class SecureHost(ThreadingHTTPServer):
             paired = self.token is not None
             age = None if self.last_seen is None else int(now-self.last_seen)
             remaining = max(0, int(self.expiry-now))
-            presence = ("waiting" if not paired else "idle" if age is None or (age >= 60 and self.background)
-                        else "background" if self.background else "idle" if age >= 14 else "online")
+            presence = ("waiting" if not paired else "idle" if age is None
+                        else "offline" if self.offline or age >= (60 if self.background else 14)
+                        else "background" if self.background else "online")
             return {"device": self.device, "projects": self.projects.describe(local=True),
                     "remote": self.via_remote, "paired": paired, "age": age, "remaining": remaining, "presence":presence,
                     "qr": self.qr if remaining and not paired else None}
@@ -964,16 +968,28 @@ class SecureHost(ThreadingHTTPServer):
                 return {"token": self.token}
             if not self.token or not hmac.compare_digest(auth, "Bearer "+self.token):
                 raise Problem(401, "请重新配对")
-            self.last_seen = time.monotonic()
+            now = time.monotonic()
             if route == "/status":
-                self.background = data.get("background") is True
-                self.via_remote = relay is not None
+                # Exit may overtake a heartbeat, or arrive after the app reopens.
+                # Accept legacy clients and allow a clock correction after silence.
+                seq = data.get("presenceSeq")
+                if (type(seq) is not int or seq > self.presence_seq
+                        or self.last_seen is None or now-self.last_seen >= 60):
+                    self.presence_seq = seq if type(seq) is int else 0
+                    self.last_seen = now
+                    self.offline = data.get("offline") is True
+                    self.background = not self.offline and data.get("background") is True
+                    self.via_remote = relay is not None
+                if data.get("offline") is True:
+                    return {"ok": True}
                 settings = self.relay.phone if self.relay else None
                 if settings and "pin" in settings and data.get("directRelay") is not True:
                     settings = None
                     if not self.old_phone_warned:
                         log.warning("请更新 Android 轻连到 0.7 以上，当前手机仅能通过局域网访问")
                         self.old_phone_warned = True
+            elif not self.offline:
+                self.last_seen = now
             key = data.get("projectId", self.default)
             receipts = self.receipts
             if route in ("/approval", "/stop"):

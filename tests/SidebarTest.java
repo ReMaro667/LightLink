@@ -79,6 +79,8 @@ public class SidebarTest {
     }
     @Test public void backConfirmsExitWithoutStoppingTheComputer()throws Exception{
         s.hide();settle();
+        java.util.List<Runnable> notices=new java.util.ArrayList<>();
+        a.exitNotice=notices::add;
         a.showChat(new JSONObject().put("messages",new JSONArray()).put("busy",true).put("stopId","active"));
         Link link=a.link;
         a.onBackPressed();settle();
@@ -88,15 +90,21 @@ public class SidebarTest {
         assertTrue(shadowOf(prompt).getMessage().toString().contains("电脑已接收的任务会继续执行"));
         prompt.getButton(AlertDialog.BUTTON_NEGATIVE).performClick();settle();
         assertFalse(a.isFinishing());assertNull(a.sheet);
+        assertTrue(notices.isEmpty());
         assertEquals("原来的草稿",a.draft.getText().toString());
         assertSame(link,a.link);assertTrue(a.stop.isEnabled());assertFalse(a.net.isShutdown());
         a.onBackPressed();settle();
         ((AlertDialog)a.sheet).getButton(AlertDialog.BUTTON_POSITIVE).performClick();settle();
+        assertEquals(1,notices.size());
+        a.onBackPressed();settle();
+        assertNull(a.sheet);
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1)); // No network response.
         assertTrue(a.isFinishing());assertFalse(a.visible);
         assertNull(a.link);assertFalse(a.stopping);
         assertTrue(a.net.isShutdown()&&a.heartbeat.isShutdown()&&a.attachments.io.isShutdown());
         assertNotNull(a.computers.active());
         a.onPause(); // Finishing must not queue a background ping on the closed executor.
+        assertEquals(1,notices.size());
     }
     @Test public void backFoldsQuestionBeforeExitAndAllowsCancelling()throws Exception{
         s.hide();settle();

@@ -386,6 +386,12 @@ def check():
                 host.dispatch("/status",auth,{"background":True})
                 app.update_panel()
                 assert app.presence=="background"
+                host.dispatch("/status",auth,{"offline":True})
+                app.update_panel()
+                assert app.presence=="offline" and app.badge.cget("text")=="手机已离线"
+                host.dispatch("/status",auth,{})
+                app.update_panel()
+                assert app.presence=="online" and app.badge.cget("text")=="手机在线"
                 root.geometry(f"{app.u(772)}x{app.u(505)}")
                 app.show_search()
                 snap("narrow05")
