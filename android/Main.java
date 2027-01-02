@@ -566,6 +566,17 @@ public final class Main extends Activity {
         JSONObject current=projects.get(project);
         return current!=null&&current.optBoolean("writable");
     }
+    boolean followsCodex(){
+        JSONObject current=projects.get(project);
+        return current!=null&&current.optBoolean("followsCodex");
+    }
+    boolean canUpload(){
+        JSONObject current=projects.get(project);
+        return current!=null&&current.optBoolean("uploads",writable());
+    }
+    boolean canReview(){
+        return followsCodex()||writable();
+    }
     void clearReview(){
         if(pendingReview!=null)version="";
         pendingReview=null;
@@ -584,7 +595,7 @@ public final class Main extends Activity {
         return "";
     }
     void paintReview(){
-        if(!online()||!projects.containsKey(project)||!writable())clearReview();
+        if(!online()||!canReview())clearReview();
         if(questionCard!=null){
             if(!projects.containsKey(project))updateQuestion(null);
             else questionCard.paint();
@@ -683,7 +694,7 @@ public final class Main extends Activity {
     void submitReview(JSONObject request,String decision,JSONArray answers){
         boolean question=answers!=null;
         if(deciding||sending||!online()||!projects.containsKey(project)||!tid.equals(request.optString("threadId")))return;
-        if(question?(questionCard==null||questionCard.request!=request):(request!=pendingReview||!writable()))return;
+        if(question?(questionCard==null||questionCard.request!=request):(request!=pendingReview||!canReview()))return;
         if(question)info.setText("正在发送回答…");
         deciding=true;closeSheet();paintReview();
         Link server=link;String key=project,id=tid;int g=generation;
@@ -724,8 +735,8 @@ public final class Main extends Activity {
         sidebar.refresh(false);
         if(chat){
             headline.setText(title);
-            accessNote.setText(writable()?"项目读写 · 手机审批":"代码只读");
-            accessNote.setTextColor(writable()?ACCENT:GRAY);
+            accessNote.setText(followsCodex()?"跟随电脑端 Codex 配置":writable()?"项目读写 · 手机审批":"代码只读");
+            accessNote.setTextColor(canReview()?ACCENT:GRAY);
             boolean uncertain=drafts.pending(draftKey())!=null&&!sending;
             receiptNote.setVisibility(uncertain&&known?View.VISIBLE:View.GONE);
             if(uncertain)receiptNote.setText(awaitingReceipt?"正在核对发送结果，消息不会自动重发":"未能确认送达，请先检查会话，避免重复发送");
@@ -1144,7 +1155,9 @@ public final class Main extends Activity {
         List<JSONObject> files=new ArrayList<>(drafts.files(draftKey()));
         if((content.isEmpty()&&files.isEmpty())||attachments.reading||questionCard!=null||deciding||sending||busy||awaitingReceipt||!online()||!projects.containsKey(project))return;
         if(!files.isEmpty()&&!attachments.supported){pop("请更新电脑端至 0.17");return;}
-        for(JSONObject file:files)if(!file.optBoolean("photo")&&!writable()){pop("请在电脑端为上传文件开启项目读写");return;}
+        for(JSONObject file:files)if(!file.optBoolean("photo")&&!canUpload()){
+            pop(followsCodex()?"请在电脑端开启项目文件上传":"请在电脑端为上传文件开启项目读写");return;
+        }
         if(content.codePointCount(0,content.length())>8000){pop("单条消息最多 8000 字，请分段发送");return;}
         if(drafts.pending(draftKey())!=null){
             String key=draftKey();int g=generation;
@@ -1159,11 +1172,12 @@ public final class Main extends Activity {
         }
         DraftBook.Pending attempt=drafts.begin(draftKey(),content);
         sending=true;paintStatus();draft.setEnabled(false);info.setText("正在发送…");
-        String id=tid,key=project;int g=generation;Link server=link;boolean write=writable();
+        String id=tid,key=project;int g=generation;Link server=link;boolean write=writable(),follow=followsCodex();
         net.execute(()->{
             boolean submitted=false;
             try{
-                JSONObject data=new JSONObject().put("text",content).put("projectId",key).put("requestId",attempt.id).put("writable",write);
+                JSONObject data=new JSONObject().put("text",content).put("projectId",key).put("requestId",attempt.id);
+                if(!follow)data.put("writable",write);
                 if(!id.isEmpty())data.put("id",id);
                 if(!files.isEmpty())data.put("uploads",attachments.upload(server,key,g,files));
                 if(g!=generation||server!=link)return;

@@ -136,16 +136,18 @@ class Uploads:
             if token is None and at==0:
                 name, image = data.get("name"), data.get("image") is True
                 if not image and not project.gate.writable:
-                    raise Problem(403, "请先在电脑端为此项目开启读写")
+                    raise Problem(403, "请先在电脑端开启项目文件上传" if project.gate.follows_codex
+                                  else "请先在电脑端为此项目开启读写")
                 if not valid_name(name) or len(name)>120:
                     raise Problem(400, "请更换附件名称，避免隐藏文件、密钥或过长的文件名")
                 if len(self.pending)>=32:
                     raise Problem(429, "未完成的附件过多，请稍后重试")
                 token = secrets.token_hex(16)
-                self.pending[token] = dict(gate=project.gate, name=name, image=image,
+                self.pending[token] = dict(gate=project.gate, grant=project.gate.upload_grant, name=name, image=image,
                                            raw=bytearray(), time=now, done=False)
             item = self.pending.get(token) if isinstance(token,str) else None
-            if not item or item["gate"] is not project.gate or item["done"] or len(item["raw"])!=at:
+            if (not item or item["gate"] is not project.gate or item["done"] or len(item["raw"])!=at
+                    or (not item["image"] and item["grant"] is not project.gate.upload_grant)):
                 raise Problem(409, "附件已失效或位置不符，请重新发送")
             if at+len(raw) > (IMAGE if item["image"] else UPLOAD):
                 del self.pending[token]
@@ -171,6 +173,7 @@ class Uploads:
         with self.lock:
             files = [self.pending.get(k) for k in ids]
             if any(not f or f["gate"] is not project.gate or not f["done"]
+                   or (not f["image"] and f["grant"] is not project.gate.upload_grant)
                    or time.monotonic()-f["time"]>=600 for f in files):
                 raise Problem(409,"附件未完成或已过期，请重新发送")
             for k in ids:
@@ -193,7 +196,7 @@ def prepare(root, gate, prompt, files):
             pictures.append(dict(type="file", mime=mime, filename=f["name"], url=url))
             continue
         if not gate.writable:
-            raise Problem(403,"此项目为只读")
+            raise Problem(403,"此项目未开启文件上传")
         try:
             if folder is None:
                 folder = root/("LightLink-"+secrets.token_hex(8))

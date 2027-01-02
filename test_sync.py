@@ -47,15 +47,64 @@ class SyncTests(unittest.TestCase):
     def post(self, route, **data):
         return self.host.dispatch("/"+route,"Bearer "+self.token,data)
 
+    def test_codex_uses_host_policy_for_start_resume_and_turn(self):
+        key=self.keys[0]
+        project=self.projects.items[key]
+        tid=str(uuid.uuid4())
+        project.history=Mock(return_value={"turns":[]})
+        cwd=str(project.root)
+        writer=self.server.return_value
+        for resume,reviewer in ((False,"auto_review"),(True,"user")):
+            self.projects.set_writable(key,resume)
+            state=self.post("status")["projects"][0]
+            self.assertTrue(state["followsCodex"])
+            self.assertEqual(state["uploads"],resume)
+            session=dict(cwd=cwd,thread={"id":tid},approvalsReviewer=reviewer,
+                         approvalPolicy="on-request",sandbox=dict(type="workspaceWrite",
+                         networkAccess=True,writableRoots=[cwd]))
+            writer.call.reset_mock()
+            writer.call.side_effect=[session, {"turn":{"id":"turn"}}, {}]
+            writer.recv.return_value={"method":"turn/completed","params":{
+                "threadId":tid,"turn":{"id":"turn","status":"completed"}}}
+            result=self.post("send",projectId=key,id=tid if resume else None,
+                             text="hello",requestId=str(uuid.uuid4()),writable=not resume,
+                             sandbox="danger-full-access",approvalPolicy="never")
+            self.assertEqual(result["id"],tid)
+            for _ in range(100):
+                if not project.busy:
+                    break
+                time.sleep(.01)
+            self.assertFalse(project.busy)
+            self.assertFalse(project.errors)
+            start,turn,_=writer.call.call_args_list
+            self.assertEqual(start.args,("thread/resume" if resume else "thread/start",))
+            self.assertEqual(start.kwargs,dict(cwd=cwd,threadId=tid) if resume else dict(cwd=cwd))
+            self.assertEqual(turn.kwargs,dict(threadId=tid,input=[dict(type="text",text="hello")]))
+
+    def test_codex_checks_directory_and_revocation_before_sending(self):
+        key=self.keys[0]
+        self.projects.set_writable(key,True)
+        project=self.projects.items[key]
+        writer=self.server.return_value
+        for cwd in (None,str(self.root),str(project.root)):
+            if cwd==str(project.root):
+                project.gate.cancel()
+            writer.call.reset_mock()
+            writer.call.side_effect=[dict(cwd=cwd,thread={"id":str(uuid.uuid4())})]
+            with self.assertRaises(Problem) as failure:
+                project.start(None,"hello")
+            self.assertEqual(failure.exception.status,409)
+            writer.call.assert_called_once_with("thread/start",cwd=str(project.root))
+            self.assertFalse(project.busy)
+
     def test_phone_cannot_elevate_or_replay(self):
         key=self.keys[0]
         tid=str(uuid.uuid4())
-        data=dict(projectId=key,text="hello",writable=True,requestId=str(uuid.uuid4()))
         project=self.projects.items[key]
         project.start=Mock()
         with self.assertRaises(Problem):
-            self.post("send",**data)
-        self.projects.set_writable(key,True)
+            self.post("upload",projectId=key,name="a.txt",bytes="YQ==",offset=0,done=True,writable=True)
+        self.assertFalse(project.gate.writable)
         with self.assertRaises(Problem):
             self.post("send",projectId=key,text="old client")
         project.start.assert_not_called()
@@ -358,7 +407,7 @@ class SyncTests(unittest.TestCase):
         key=self.keys[0]
         writer=self.server.return_value
         def call(method,**kw):
-            if method=="thread/start":return {"thread":{"id":tid}}
+            if method=="thread/start":return {"thread":{"id":tid},"cwd":kw["cwd"]}
             if method=="turn/start":return {"turn":{"id":"T"}}
             if method=="thread/unsubscribe":return {}
             raise AssertionError(method)
@@ -377,7 +426,7 @@ class SyncTests(unittest.TestCase):
             threads.append(worker(*args,**kwargs))
             return threads[-1]
         with patch("bridge.threading.Thread",side_effect=capture):
-            self.assertEqual(self.post("send",projectId=key,text="hello")["id"],tid)
+            self.assertEqual(self.post("send",projectId=key,text="hello",requestId=str(uuid.uuid4()))["id"],tid)
             self.assertTrue(arrived.wait(2))
             live=self.post("read",projectId=key,id=tid)
             self.assertTrue(live["busy"])

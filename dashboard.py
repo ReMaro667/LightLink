@@ -78,10 +78,12 @@ class Dashboard:
                     log.warning("OpenCode 目录暂不可用，已跳过 · %s", path)
             # IDs bind a grant to the same machine pairing, directory and tool.
             enabled = saved.get("writeEnabled", [])
-            if isinstance(enabled, list):
-                for row in self.host.projects.describe():
-                    if row["id"] in enabled:
-                        self.host.projects.set_writable(row["id"], True)
+            # Before 0.19, enabling Codex writes also explicitly allowed uploads.
+            uploads = saved.get("uploadEnabled", enabled)
+            for row in self.host.projects.describe():
+                grants = uploads if row["followsCodex"] else enabled
+                if isinstance(grants, list) and row["id"] in grants:
+                    self.host.projects.set_writable(row["id"], True)
             downloads = saved.get("downloadEnabled", [])
             if isinstance(downloads,list):
                 for row in self.host.projects.describe():
@@ -95,7 +97,8 @@ class Dashboard:
 
     def save(self):
         projects = self.host.projects.describe(local=True)
-        enabled = [p["id"] for p in projects if p["visible"] and p["writable"]]
+        enabled = [p["id"] for p in projects if p["visible"] and not p["followsCodex"] and p["writable"]]
+        uploads = [p["id"] for p in projects if p["visible"] and p["followsCodex"] and p["uploads"]]
         downloads = [p["id"] for p in projects if p["visible"] and p["downloads"]]
         # Keep the legacy keys Codex-only, including when both tools share a folder.
         opened = [{"path":p["path"], "visible":p["visible"]} for p in projects if p["engine"]=="opencode"]
@@ -107,7 +110,7 @@ class Dashboard:
                               "hidden": [p["path"] for p in projects if not p["visible"]],
                               "order": [p["path"] for p in projects],
                               "recent": self.recent, "opencode": opened, "writeEnabled": enabled,
-                              "downloadEnabled": downloads}, ensure_ascii=False, indent=2)
+                              "uploadEnabled": uploads, "downloadEnabled": downloads}, ensure_ascii=False, indent=2)
         tmp = None
         try:
             self.history.parent.mkdir(parents=True, exist_ok=True)
@@ -173,7 +176,10 @@ class Dashboard:
     def set_writable(self, key, enabled):
         self.host.projects.set_writable(key, enabled)
         self.save()
-        log.info("项目权限已改为%s", "读写，手机审批" if enabled else "只读")
+        if self.host.projects.items[key].gate.follows_codex:
+            log.info("已%s项目文件上传", "开启" if enabled else "关闭")
+        else:
+            log.info("项目权限已改为%s", "读写，手机审批" if enabled else "只读")
 
     def set_visible(self, key, visible):
         self.host.projects.set_visible(key, visible)

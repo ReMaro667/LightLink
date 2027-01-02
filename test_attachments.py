@@ -55,6 +55,20 @@ class Files(unittest.TestCase):
         with self.assertRaises(Problem):
             self.upload("fake.png",b"plain",image=True)
 
+    def test_codex_upload_revocation_does_not_reset_chat(self):
+        gate=self.project.gate
+        self.projects.set_writable(self.key,True)
+        token=self.upload("sample.txt",b"sample")
+        picture=self.upload("pic.png",b"\x89PNG\r\n\x1a\n"+b"x"*100,image=True)
+        self.projects.set_writable(self.key,False)
+        self.projects.set_writable(self.key,True)
+        self.assertIs(self.project.gate,gate)
+        self.assertFalse(gate.cancelled)
+        self.assertTrue(gate.can_review)
+        with self.assertRaises(Problem):
+            self.server.receipts.uploads.take(self.project,[token])
+        self.assertTrue(self.server.receipts.uploads.take(self.project,[picture])[0]["image"])
+
     def test_upload_binding_replay_and_links(self):
         self.projects.set_writable(self.key,True)
         for name in ["a/b",r"..\x","a:b","NUL.txt",".env","x.","a\0b","x.key"]:

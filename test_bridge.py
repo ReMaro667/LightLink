@@ -32,6 +32,8 @@ class Local(unittest.TestCase):
         self.token = self.code
 
     def post(self, path, status=200, **data):
+        if path=="send":
+            data.setdefault("requestId",str(uuid.uuid4()))
         conn = http.client.HTTPSConnection("127.0.0.1",self.host.server_port,context=self.ctx,timeout=55)
         conn.connect()
         self.assertEqual(hashlib.sha256(conn.sock.getpeercert(True)).hexdigest(),self.host.payload.split("|")[3])
@@ -278,6 +280,40 @@ class PortableCache(unittest.TestCase):
         key=reopened.host.projects.describe(local=True)[1]["id"]
         reopened.remove(key,forget=True)
         self.assertEqual(len(self.launch().host.projects.describe(local=True)),1)
+
+    def test_codex_upload_migration_and_pairing(self):
+        app=self.launch()
+        app.add(self.project)
+        key=app.host.projects.describe()[0]["id"]
+        seed=app.host.projects.seed
+        def reload():
+            projects=Projects()
+            projects.seed=seed
+            self.addCleanup(projects.close)
+            return Dashboard(SimpleNamespace(projects=projects))
+        saved=json.loads(self.file.read_text("utf8"))
+        saved.pop("uploadEnabled",None)
+        saved["writeEnabled"]=[key]
+        self.file.write_text(json.dumps(saved),"utf8")
+        restored=reload()
+        row=restored.host.projects.describe()[0]
+        self.assertTrue(row["followsCodex"] and row["uploads"])
+        self.assertFalse(row["downloads"])
+        restored.save()
+        saved=json.loads(self.file.read_text("utf8"))
+        self.assertEqual(saved["uploadEnabled"],[key])
+        self.assertEqual(saved["writeEnabled"],[])
+        self.assertFalse(self.launch().host.projects.describe()[0]["uploads"])
+        restored.set_downloads(key,True)
+        restored.set_writable(key,False)
+        row=reload().host.projects.describe()[0]
+        self.assertTrue(row["downloads"] and row["followsCodex"])
+        self.assertFalse(row["uploads"])
+        restored.set_visible(key,False)
+        restored.set_visible(key,True)
+        row=reload().host.projects.describe()[0]
+        self.assertTrue(row["followsCodex"])
+        self.assertFalse(row["uploads"] or row["downloads"])
 
     def test_write_enabled_only_for_same_pair_and_engine(self):
         app=self.launch()

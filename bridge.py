@@ -161,7 +161,7 @@ class Bridge:
         self.lock = threading.RLock()
         self.busy = None
         self.preview = None
-        self.gate = Gate()
+        self.gate = Gate(follows_codex=True)
         self.questions = {}
         self.writer = None
         self.errors = {}
@@ -260,17 +260,8 @@ class Bridge:
             stack = ExitStack()
             try:
                 writer = Server(stack, startup_options=("-c", "thread_unload_delay_secs=0"))
-                opts = dict(cwd=str(self.root), sandbox="read-only", approvalPolicy="never")
-                if gate.writable:
-                    settings = writer.call("config/read", cwd=str(self.root))["config"]
-                    config = {"sandbox_workspace_write.network_access":False,
-                              "sandbox_workspace_write.writable_roots":[],
-                              "sandbox_workspace_write.exclude_tmpdir_env_var":True,
-                              "sandbox_workspace_write.exclude_slash_tmp":True}
-                    if os.name=="nt" and not (settings.get("windows") or {}).get("sandbox"):
-                        config["windows.sandbox"] = "unelevated"
-                    opts.update(sandbox="workspace-write", approvalPolicy="untrusted", approvalsReviewer="user",
-                                config=config)
+                # Let App Server resolve the computer's Codex settings for this cwd.
+                opts = dict(cwd=str(self.root))
                 if tid:
                     try:
                         session = writer.call("thread/resume", threadId=tid, **opts)
@@ -281,14 +272,8 @@ class Bridge:
                 else:
                     session = writer.call("thread/start", **opts)
                     tid = session["thread"]["id"]
-                if gate.writable:
-                    sandbox = session.get("sandbox") or {}
-                    if (session.get("approvalPolicy")!="untrusted" or session.get("approvalsReviewer")!="user"
-                            or sandbox.get("type")!="workspaceWrite" or sandbox.get("networkAccess")
-                            or sandbox.get("writableRoots") or not sandbox.get("excludeTmpdirEnvVar")
-                            or not sandbox.get("excludeSlashTmp") or not session.get("cwd")
-                            or Path(session["cwd"]).resolve()!=self.root or gate.cancelled):
-                        raise Problem(409,"Codex 未启用项目沙箱和手动审批，本次未发送")
+                if not session.get("cwd") or Path(session["cwd"]).resolve()!=self.root:
+                    raise Problem(409,"Codex 会话目录与共享项目不一致，本次未发送")
                 if gate.cancelled:
                     raise Problem(409,"项目授权已失效")
                 prompt, pictures = prepare(self.root,gate,prompt,files)
@@ -488,7 +473,7 @@ class Projects:
                 bridge = OpenCode(root, self.opencode)
             key = hmac.digest(self.seed, identity, "sha256").hex()[:20]
             self.items[key] = bridge or Bridge(root, self.reader)
-            self.items[key].gate = Gate(writable)
+            self.items[key].gate = Gate(writable, follows_codex=engine=="codex")
             self.items[key].downloads = False
             self.names[key] = label
             self.active[key] = 0
@@ -499,6 +484,7 @@ class Projects:
     def describe(self, *, local=False):
         with self.lock:
             return [{"id": k, "name": self.names[k], "engine": getattr(b, "engine", "codex"),
+                     "followsCodex":b.gate.follows_codex, "uploads":b.gate.writable,
                      "writable":b.gate.writable, "downloads":b.downloads, "approvalThread":b.gate.view(),
                      **({"path":str(b.root), "visible":k not in self.hidden} if local else {}),
                      "busy": bool(b.busy)} for k, b in self.items.items() if local or k not in self.hidden]
@@ -516,17 +502,23 @@ class Projects:
                 raise Problem(404, "项目已移除")
             if enabled and key in self.hidden:
                 raise Problem(409,"请先在手机端显示此项目")
+            if project.gate.follows_codex:
+                # Rotate only the upload grant. Chat questions and approvals
+                # belong to the pairing and must survive this switch.
+                if self.active[key]:
+                    raise Problem(409, "请等待当前请求结束后再切换上传权限")
+                if enabled != project.gate.writable:
+                    project.gate.upload_grant = object() if enabled else None
+                return
             if project.busy or self.active[key]:
                 raise Problem(409, "请等待项目当前请求结束后再切换权限")
-            project.gate.cancel()
-            project.gate = Gate(enabled)
+            project.gate = project.gate.replace(enabled)
 
     def revoke(self):
         with self.lock:
             for project in self.items.values():
                 project.downloads = False
-                project.gate.cancel()
-                project.gate = Gate()
+                project.gate = project.gate.replace()
 
     def set_visible(self, key, visible):
         with self.lock:
@@ -537,8 +529,7 @@ class Projects:
             else:
                 self.hidden.add(key)
                 self.items[key].downloads = False
-                self.items[key].gate.cancel()
-                self.items[key].gate = Gate()
+                self.items[key].gate = self.items[key].gate.replace()
 
     def remove(self, key):
         with self.lock:
@@ -931,8 +922,8 @@ class SecureHost(ThreadingHTTPServer):
             if route == "/approval":
                 with self.projects.lock:
                     project = self.projects.items.get(key) if isinstance(key,str) else None
-                    if not project or key in self.projects.hidden or not project.gate.writable:
-                        raise Problem(403, "此项目未开启读写")
+                    if not project or key in self.projects.hidden or not project.gate.can_review:
+                        raise Problem(403, "此项目未开放审批")
                     if not project.root.is_dir() or project.root.resolve()!=project.root:
                         raise Problem(409, "项目位置已更改")
                     return project.gate.decide(data.get("id"),data.get("approvalId"),data.get("decision"))
@@ -988,9 +979,9 @@ class SecureHost(ThreadingHTTPServer):
                 if pending:
                     result = dict(result, approval=pending)
                 return chat_snapshot(result, data)
-            if data.get("writable", False) is not project.gate.writable:
+            if not project.gate.follows_codex and data.get("writable", False) is not project.gate.writable:
                 raise Problem(409, "项目权限已变化，请刷新或更新手机端后再发送")
-            if project.gate.writable or "uploads" in data:
+            if project.gate.can_review or "uploads" in data:
                 if not data.get("requestId"):
                     raise Problem(400, "发送需要消息编号")
                 self.validate_read(receipts, key)

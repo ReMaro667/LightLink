@@ -46,11 +46,11 @@ final class Attachments {
         LinearLayout box=a.sheet("附件与项目");
         JSONObject project=a.projects.get(a.project);
         if(supported&&project!=null&&a.online()){
-            boolean write=a.writable(),download=project.optBoolean("downloads");
+            boolean write=a.canUpload(),download=project.optBoolean("downloads"),follow=a.followsCodex();
             box.addView(a.button("发送图片",true,v->pick(PHOTO)));
             a.gap(box,8);
-            box.addView(a.button(write?"上传文件":"上传文件  ·  需开启读写",false,v->{
-                if(write)pick(FILE);else a.pop("请在电脑端点项目旁的 •••，开启读写与手机审批");
+            box.addView(a.button(write?"上传文件":follow?"上传文件  ·  未开启":"上传文件  ·  需开启读写",false,v->{
+                if(write)pick(FILE);else a.pop(follow?"请在电脑端点项目旁的 •••，开启项目文件上传":"请在电脑端点项目旁的 •••，开启读写与手机审批");
             }));
             a.gap(box,8);
             box.addView(a.button(download?"浏览和下载项目文件":"项目文件下载  ·  未开启",false,v->{

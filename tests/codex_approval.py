@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 from bridge import Bridge
 from approvals import Gate
+from sync_probe import Server
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -40,6 +41,8 @@ class Fixture(BaseHTTPRequestHandler):
             name="exec_command" if "exec_command" in tools else "shell_command"
             command="powershell.exe -NoProfile -Command \"Write-Output lightlink-check\""
             args={"cmd" if name=="exec_command" else "command":command}
+            if getattr(self.server,"request_review",False):
+                args.update(sandbox_permissions="require_escalated",justification="Print the fixture marker?")
             if getattr(self.server,"edit",False):
                 args={"cmd" if name=="exec_command" else "command":
                       "apply_patch <<'PATCH'\n*** Begin Patch\n*** Add File: check.txt\n+hello\n*** End Patch\nPATCH"}
@@ -70,6 +73,11 @@ def run(root,model):
     (home/"config.toml").write_text(f"""
 model = "gpt-5.4"
 model_provider = "fixture"
+approval_policy = "on-request"
+approvals_reviewer = "user"
+sandbox_mode = "read-only"
+[windows]
+sandbox = "unelevated"
 [model_providers.fixture]
 name = "Local fixture"
 base_url = "http://127.0.0.1:{model.server_port}/v1"
@@ -79,7 +87,31 @@ requires_openai_auth = false
     with patch.dict(os.environ,{"CODEX_HOME":str(home)}), closing(Bridge(project)) as agent:
         for key in ("OPENAI_API_KEY","CODEX_API_KEY","OPENAI_BASE_URL"):
             os.environ.pop(key,None)
-        agent.gate=Gate(True, timeout=15)
+        config=home/"config.toml"
+        manual=config.read_text("utf8")
+        config.write_text(manual.replace('approvals_reviewer = "user"','approvals_reviewer = "auto_review"')
+                                .replace('sandbox_mode = "read-only"','sandbox_mode = "workspace-write"'),"utf8")
+        sessions=[]
+        call=Server.call
+        def record(server,method,**params):
+            result=call(server,method,**params)
+            if method in ("thread/start","thread/resume"):
+                sessions.append((method,result["approvalsReviewer"],result["sandbox"]["type"]))
+            return result
+        model.issue=False
+        tid=None
+        with patch.object(Server,"call",record):
+            for method in ("thread/start","thread/resume"):
+                tid=agent.start(tid,"Reply without tools.")["id"]
+                end=time.monotonic()+30
+                while agent.busy and time.monotonic()<end:
+                    time.sleep(.05)
+                assert not agent.busy and not agent.errors,agent.errors
+                assert sessions[-1]==(method,"auto_review","workspaceWrite"),sessions
+                print("PASS Codex host policy",sessions[-1],flush=True)
+        config.write_text(manual,"utf8")
+        agent.gate=Gate(follows_codex=True, timeout=15)
+        model.request_review=True
         tid=None
         for edit,answer in ((False,"reject"),(False,"once"),(True,"reject"),(True,"once")):
             model.edit=edit

@@ -270,6 +270,25 @@ public class SidebarTest {
         a.openChat("b","1","其他项目");settle();assertNull(a.questionCard);
     }
 
+    @Test public void codexReviewDoesNotDependOnFileTransfers()throws Exception{
+        s.hide();settle();
+        JSONObject project=a.projects.get("a").put("followsCodex",true).put("writable",false)
+                .put("uploads",false).put("downloads",false);
+        JSONObject request=new JSONObject().put("id","once").put("threadId","1")
+                .put("kind","执行命令").put("detail","echo test");
+        a.showChat(new JSONObject().put("messages",new JSONArray()).put("busy",true).put("approval",request));
+        settle();
+        assertEquals("跟随电脑端 Codex 配置",a.accessNote.getText().toString());
+        assertFalse(a.canUpload());assertTrue(a.review.isShown());
+        a.attachments.supported=true;a.attachments.menu();settle();
+        View menu=a.sheet.getWindow().getDecorView();
+        assertNotNull(findText(menu,"上传文件  ·  未开启"));
+        assertNull(findText(menu,"需开启读写"));
+        a.closeSheet();
+        project.put("uploads",true);
+        assertTrue(a.canUpload());assertFalse(project.optBoolean("downloads"));
+        assertTrue(a.canReview());
+    }
     @Test public void approvalShowsLiteralCommandAndExpiresOnChange()throws Exception{
         a.computers=a.computers.remember("a","1");s.hide();settle();
         a.projects.get("a").put("writable",true);

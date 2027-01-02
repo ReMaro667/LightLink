@@ -12,12 +12,27 @@ log = logging.getLogger("lightlink")
 
 
 class Gate:
-    def __init__(self, writable=False, timeout=120):
-        self.writable = writable
+    def __init__(self, writable=False, timeout=120, *, follows_codex=False):
+        # The legacy writable bit authorizes uploads. Only OpenCode also uses
+        # it to select a chat policy. Codex may request review without uploads.
+        self.upload_grant = object() if writable else None
+        self.follows_codex = follows_codex
         self.timeout = timeout
         self.lock = threading.Lock()
         self.pending = None
         self.cancelled = False
+
+    @property
+    def writable(self):
+        return self.upload_grant is not None
+
+    @property
+    def can_review(self):
+        return self.follows_codex or self.writable
+
+    def replace(self, writable=False):
+        self.cancel()
+        return Gate(writable, follows_codex=self.follows_codex)
 
     def cancel(self):
         self.dismiss(revoke=True)
@@ -54,7 +69,7 @@ class Gate:
         return {"ok":True}
 
     def ask(self, tid, kind, detail, reason="", cwd=""):
-        if not self.writable or not tid or not isinstance(detail, str) or not detail.strip():
+        if not self.can_review or not tid or not isinstance(detail, str) or not detail.strip():
             return False
         # Do not seek approval for a command the reviewer cannot see in full.
         if len(detail)>24000 or any(c in detail for c in "\0\u202a\u202b\u202d\u202e\u2066\u2067\u2068"):
@@ -93,7 +108,7 @@ def codex_decision(gate, root, tid, turn_id, event, changes):
     if method not in ("item/commandExecution/requestApproval","item/fileChange/requestApproval"):
         return None
     allow = False
-    if p.get("threadId")==tid and p.get("turnId")==turn_id and gate.writable:
+    if p.get("threadId")==tid and p.get("turnId")==turn_id and gate.can_review:
         if method == "item/commandExecution/requestApproval":
             cwd = p.get("cwd") or str(root)
             choices = p.get("availableDecisions")

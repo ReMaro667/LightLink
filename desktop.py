@@ -181,7 +181,7 @@ class Window:
             tab.config(anchor="w",font=self.font(15,True),pady=u(11),compound="left",text="  "+title)
             tab.pack(fill="x",padx=u(14),pady=u(4))
             self.tabs.append(tab)
-        self.text(sidebar,"按项目授权    ·    v0.18",12,MUTED).pack(side="bottom",anchor="w",padx=u(23),pady=u(21))
+        self.text(sidebar,"共享项目    ·    v0.19",12,MUTED).pack(side="bottom",anchor="w",padx=u(23),pady=u(21))
         self.body=tk.Frame(root,bg=WHITE)
         self.body.pack(fill="both",expand=True)
         footer = tk.Frame(self.body,bg=WHITE)
@@ -765,7 +765,9 @@ class Window:
                 shown=item["visible"]
                 def menu():
                     popup=tk.Menu(line,tearoff=False,font=self.font(14))
-                    popup.add_command(label="设为只读" if item["writable"] else "开启读写与手机审批…",
+                    access=("关闭项目文件上传" if item["uploads"] else "开启项目文件上传…") if item["followsCodex"] else (
+                            "设为只读" if item["writable"] else "开启读写与手机审批…")
+                    popup.add_command(label=access,
                                       command=lambda:self.change_access(item), state="normal" if shown else "disabled")
                     popup.add_command(label="关闭项目文件下载" if item["downloads"] else "开启项目文件下载…",
                                       command=lambda:self.change_downloads(item), state="normal" if shown else "disabled")
@@ -805,7 +807,12 @@ class Window:
             meta=tk.Frame(line,bg=WHITE)
             meta.pack(fill="x",expand=True,side="left")
             if item:
-                name += "  ·  读写" if item["writable"] else "  ·  只读"
+                if item["followsCodex"]:
+                    name += "  ·  跟随 Codex"
+                    if item["uploads"]:
+                        name += "  ·  可上传"
+                else:
+                    name += "  ·  读写" if item["writable"] else "  ·  只读"
                 if item["downloads"]:
                     name += "  ·  可下载"
                 if item.get("approvalThread"):
@@ -876,7 +883,7 @@ class Window:
         enabled = not item["downloads"]
         if enabled and not messagebox.askyesno("开启项目文件下载",item["name"]+"\n"+item["path"]+
                 "\n\n已配对的手机将能浏览和下载此目录及子目录中的普通文件，包括已有文件。"
-                "请先移出敏感资料。只读项目同样可下载。\n\n确认开启？",parent=self.root,default="no"):
+                "请先移出敏感资料。下载权限独立于聊天权限。\n\n确认开启？",parent=self.root,default="no"):
             return
         try:
             self.panel.set_downloads(item["id"], enabled)
@@ -886,10 +893,12 @@ class Window:
 
     def change_access(self, item):
         enabled=not item["writable"]
-        if enabled:
-            scope=("OpenCode 写入文件和执行命令前会请求手机确认。" if item["engine"]=="opencode" else
-                   "Codex 可以在项目内直接改文件，未受信任的命令由手机审批。")
-            if not messagebox.askyesno("开启项目读写",item["name"]+"\n"+item["path"]+"\n\n"+scope+
+        if enabled and item["followsCodex"]:
+            if not messagebox.askyesno("开启项目文件上传",item["name"]+"\n"+item["path"]+
+                    "\n\n手机发送的普通附件会直接保存在项目的新文件夹中。聊天仍使用电脑上的 Codex 配置。\n\n确认开启？",parent=self.root,default="no"):
+                return
+        elif enabled:
+            if not messagebox.askyesno("开启项目读写",item["name"]+"\n"+item["path"]+"\n\nOpenCode 写入文件和执行命令前会请求手机确认。"+
                     "\n手机发送的普通附件会直接保存在项目的新文件夹中。批准的命令可能影响项目外的文件。请只为可信项目开启。\n\n确认开启？",parent=self.root,default="no"):
                 return
         try:
