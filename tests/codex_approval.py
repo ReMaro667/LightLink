@@ -5,7 +5,7 @@ import tempfile
 import threading
 import time
 import zlib
-from contextlib import closing
+from contextlib import closing, ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -35,6 +35,10 @@ class Fixture(BaseHTTPRequestHandler):
             self.wfile.flush()
 
         event("response.created",response={"id":"resp_1","status":"in_progress"})
+        if hasattr(self.server,"paused"):
+            self.server.paused.set()
+            self.server.release.wait(15)
+            return
         if self.server.issue:
             self.server.issue=False
             tools={tool.get("name") for tool in body.get("tools",[])}
@@ -150,6 +154,27 @@ requires_openai_auth = false
             elif not edit:
                 assert "lightlink-check" in model.output and "code 0" in model.output, model.output[:300]
             print("PASS Codex App Server decision + live and history counts",req["kind"],answer,flush=True)
+
+        # Hold a real turn open, exit LightLink, then acquire that same thread
+        # from an independent App Server without sending another model request.
+        model.paused=threading.Event()
+        model.release=threading.Event()
+        try:
+            tid=agent.start(None,"Wait for interruption.")["id"]
+            assert model.paused.wait(10)
+            writer=agent.writer
+            with patch.object(writer,"terminate",wraps=writer.terminate) as force:
+                agent.close()
+                force.assert_not_called()
+            assert writer.p.poll() is not None and not agent.busy
+            with ExitStack() as stack:
+                next_writer=Server(stack)
+                session=next_writer.call("thread/resume",threadId=tid,cwd=str(project))
+                assert session["thread"]["id"]==tid
+                next_writer.call("thread/unsubscribe",threadId=tid)
+            print("PASS interrupted turn releases the writer for another App Server",flush=True)
+        finally:
+            model.release.set()
 
 
 if __name__=="__main__":

@@ -78,15 +78,22 @@ class Server:
                     raise RuntimeError(method, msg["error"]["message"][:350])
                 return msg["result"]
 
-    def close(self):
+    def terminate(self):
         if self.p.poll() is None:
+            self.p.kill()
+            self.p.wait()
+
+    def close(self):
+        try:
             self.p.stdin.close()
+        except OSError:
+            # The child may already have disconnected. Still reap it below.
+            pass
+        if self.p.poll() is None:
             try:
                 self.p.wait(timeout=6)
             except subprocess.TimeoutExpired:
-                self.p.kill()
-                self.p.wait()
-        self.p.stdin.close()
+                self.terminate()
         self.worker.join(timeout=1)
 
     def read(self, tid):

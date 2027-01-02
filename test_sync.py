@@ -431,15 +431,91 @@ class SyncTests(unittest.TestCase):
             live=self.post("read",projectId=key,id=tid)
             self.assertTrue(live["busy"])
             self.assertEqual(live["messages"][-1]["text"],"partial")
+            self.post("status",background=True)
+            self.host.last_seen=time.monotonic()-120
+            self.assertEqual(self.host.dashboard_state()["presence"],"idle")
+            self.assertEqual(b.busy,tid)
+            self.assertFalse(b.released.is_set())
+            writer.send.assert_not_called()
             events.put({"method":"turn/completed","params":{"threadId":tid,"turn":{"id":"T","status":"completed"}}})
         # Wait for the worker to release the writer before checking the canonical transcript.
         threads[-1].join(2)
         self.assertFalse(threads[-1].is_alive())
+        self.assertTrue(b.released.is_set())
+        writer.call.assert_called_with("thread/unsubscribe",threadId=tid)
+        writer.send.assert_not_called()
         self.assertIsNone(b.preview)
         b.history=Mock(return_value={"turns":[{"items":[{"type":"agentMessage","text":"canonical"}]}]})
         final=self.post("read",projectId=key,id=tid)
         self.assertFalse(final["busy"])
         self.assertEqual(final["messages"][-1]["text"],"canonical")
+
+    def test_exit_interrupts_only_owned_turn_and_waits_for_release(self):
+        b=self.projects.items[self.keys[0]]
+        writer=self.server.return_value
+        tid=str(uuid.uuid4())
+        closed=threading.Event()
+        def connect(stack,**kwargs):
+            stack.callback(closed.set)
+            return writer
+        self.server.side_effect=connect
+        writer.call.side_effect=[dict(thread={"id":tid},cwd=str(b.root)),dict(turn={"id":"T"}),{}]
+        def recv(deadline):
+            if not writer.send.called:
+                b.closing.wait(2)
+                raise queue.Empty
+            return dict(method="turn/completed",params=dict(threadId=tid,turn=dict(id="T",status="interrupted")))
+        writer.recv.side_effect=recv
+        b.start(None,"test")
+        self.host.server_close()
+        self.projects.close()
+        writer.send.assert_called_once_with(dict(id="shutdown",method="turn/interrupt",
+                                                 params=dict(threadId=tid,turnId="T")))
+        writer.call.assert_called_with("thread/unsubscribe",threadId=tid)
+        writer.terminate.assert_not_called()
+        self.assertTrue(closed.is_set() and b.released.is_set())
+        self.assertIsNone(b.busy)
+        self.assertIsNone(b.writer)
+        with self.assertRaises(Problem):
+            b.start(None,"late request")
+        self.server.assert_called_once()
+
+    def test_exit_while_acquiring_writer_prevents_turn_start(self):
+        b=self.projects.items[self.keys[0]]
+        writer=self.server.return_value
+        def starting(method,**kwargs):
+            self.assertTrue(self.projects.describe(local=True)[0]["busy"])
+            b.request_close()
+            return dict(thread={"id":str(uuid.uuid4())},cwd=str(b.root))
+        writer.call.side_effect=starting
+        with self.assertRaises(Problem):
+            b.start(None,"test")
+        writer.call.assert_called_once_with("thread/start",cwd=str(b.root))
+        self.assertTrue(b.released.is_set())
+        self.assertFalse(b.busy)
+
+    def test_exit_reaps_unresponsive_writer_without_touching_reader(self):
+        b=self.projects.items[self.keys[0]]
+        writer=self.server.return_value
+        tid=str(uuid.uuid4())
+        writer.call.side_effect=[dict(thread={"id":tid},cwd=str(b.root)),dict(turn={"id":"T"})]
+        blocked=threading.Event()
+        stopped=threading.Event()
+        def recv(deadline):
+            blocked.set()
+            stopped.wait(4)
+            raise RuntimeError("server exited")
+        writer.recv.side_effect=recv
+        writer.terminate.side_effect=stopped.set
+        b.start(None,"test")
+        self.assertTrue(blocked.wait(2))
+        wait=b.released.wait
+        with patch.object(b.released,"wait",side_effect=lambda seconds:wait(0 if seconds==5 else seconds)):
+            b.close()
+        writer.terminate.assert_called_once_with()
+        self.assertTrue(b.released.is_set())
+        self.assertIsNone(b.busy)
+        self.assertFalse(b.reader.closed)
 
     def test_last_message_delta(self):
         data={"version":"","prefix":""}

@@ -980,14 +980,20 @@ class Window:
         if self.tray:
             self.tray.close()
         self.root.withdraw()
-        if self.panel:
-            host=self.panel.host
-            if self.listening:
-                host.shutdown()
-            host.server_close()
-            host.projects.close()
+        self.stop_host()
         log.removeHandler(self.logs)
         self.root.destroy()
+
+    def stop_host(self):
+        if self.panel:
+            host=self.panel.host
+            try:
+                if self.listening:
+                    host.shutdown()
+                host.server_close()
+            finally:
+                host.projects.close()
+                self.panel=None
 
 
 def launch(projects,ip):
@@ -1000,5 +1006,6 @@ def launch(projects,ip):
     try:
         root.mainloop()
     finally:
+        window.stop_host()
         if window.tray:
             window.tray.close()

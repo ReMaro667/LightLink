@@ -164,13 +164,30 @@ class Bridge:
         self.gate = Gate(follows_codex=True)
         self.questions = {}
         self.writer = None
+        self.closing = threading.Event()
+        self.released = threading.Event()
+        self.released.set()
+        self._write_server = None
         self.errors = {}
         self.owns_reader = reader is None
         self.reader = reader or Reader()
         self.images = Images()
 
-    def close(self):
+    def request_close(self):
+        # start() may be waiting for an RPC while holding self.lock.
+        self.closing.set()
         self.gate.cancel()
+
+    def close(self):
+        self.request_close()
+        if not self.released.wait(5):
+            # Only the dedicated child for this turn, never the desktop client.
+            server = self._write_server
+            if server is not None:
+                log.warning("Codex 未及时响应退出，正在关闭轻连的写入进程")
+                server.terminate()
+            if not self.released.wait(2):
+                log.warning("轻连退出时未收到写入线程结束通知")
         if self.owns_reader:
             self.reader.close()
 
@@ -246,6 +263,8 @@ class Bridge:
         return {"ok":True}
 
     def start(self, tid, prompt, *, followup=None, files=()):
+        if self.closing.is_set():
+            raise Problem(409, "轻连正在退出")
         if not isinstance(prompt, str) or not prompt.strip() or (followup is None and len(prompt)>8000):
             raise Problem(400, "请输入 1 到 8000 字")
         gate = self.gate
@@ -258,8 +277,14 @@ class Bridge:
             if self.busy:
                 raise Problem(409, "上一条请求仍在执行，请稍后再试")
             stack = ExitStack()
+            self.released.clear()
             try:
+                if self.closing.is_set():
+                    raise Problem(409, "轻连正在退出")
                 writer = Server(stack, startup_options=("-c", "thread_unload_delay_secs=0"))
+                self._write_server = writer
+                if self.closing.is_set():
+                    raise Problem(409, "轻连正在退出")
                 # Let App Server resolve the computer's Codex settings for this cwd.
                 opts = dict(cwd=str(self.root))
                 if tid:
@@ -274,10 +299,12 @@ class Bridge:
                     tid = session["thread"]["id"]
                 if not session.get("cwd") or Path(session["cwd"]).resolve()!=self.root:
                     raise Problem(409,"Codex 会话目录与共享项目不一致，本次未发送")
-                if gate.cancelled:
+                if gate.cancelled or self.closing.is_set():
                     raise Problem(409,"项目授权已失效")
                 prompt, pictures = prepare(self.root,gate,prompt,files)
                 inputs = [dict(type="text", text=prompt)] + [dict(type="image",url=p["url"]) for p in pictures]
+                if gate.cancelled or self.closing.is_set():
+                    raise Problem(409,"项目授权已失效")
                 turn = writer.call("turn/start", threadId=tid, input=inputs)["turn"]
                 self.errors.pop(tid, None)
                 self.busy = tid
@@ -306,17 +333,33 @@ class Bridge:
                                  daemon=True).start()
                 return {"id": tid}
             except Exception:
-                self.busy = None
-                self.writer = None
-                self.preview = None
-                stack.close()
+                self.release_writer(stack)
                 raise
+
+    def release_writer(self, stack):
+        # Keep the project busy until the owner of the session lock has exited.
+        try:
+            stack.close()
+        finally:
+            with self.lock:
+                self._write_server = self.writer = None
+                self.busy = self.preview = None
+                self.released.set()
 
     def finish(self, stack, writer, tid, turn_id, changes, gate):
         error = ""
         try:
             deadline = time.monotonic()+1800
+            interrupting = False
             while True:
+                if self.closing.is_set() and not interrupting:
+                    # Keep one reader for both the reply and turn/completed.
+                    interrupting = True
+                    writer.send(dict(id="shutdown", method="turn/interrupt",
+                                     params=dict(threadId=tid, turnId=turn_id)))
+                    deadline = time.monotonic()+3
+                if time.monotonic() >= deadline:
+                    raise queue.Empty
                 try:
                     event = writer.recv(min(deadline,time.monotonic()+1))
                 except queue.Empty:
@@ -366,21 +409,21 @@ class Bridge:
             with self.lock:
                 self.writer = None
             writer.call("thread/unsubscribe", threadId=tid)
-        except (queue.Empty, RuntimeError, OSError):
+        except (queue.Empty, RuntimeError, OSError, ValueError):
             error = "等待结果超时或后台断开，请检查会话记录"
         finally:
-            stack.close()
             with self.lock:
                 self.writer = None
                 for key,q in list(self.questions.items()):
                     if q.turn==turn_id and (error or q.rpc is not None or q.sent or not q.valid()):
                         self.questions.pop(key)
                         q.resolve(False)
-                self.busy = None
-                self.preview = None
                 if error:
                     self.errors[tid] = error
-            if error:
+            self.release_writer(stack)
+            if self.closing.is_set():
+                log.info("轻连已关闭本轮 Codex 写入进程")
+            elif error:
                 log.warning(error)
             else:
                 log.info("Codex 已完成回复，已释放会话")
@@ -487,7 +530,8 @@ class Projects:
                      "followsCodex":b.gate.follows_codex, "uploads":b.gate.writable,
                      "writable":b.gate.writable, "downloads":b.downloads, "approvalThread":b.gate.view(),
                      **({"path":str(b.root), "visible":k not in self.hidden} if local else {}),
-                     "busy": bool(b.busy)} for k, b in self.items.items() if local or k not in self.hidden]
+                     "busy": bool(b.busy) or (isinstance(b, Bridge) and not b.released.is_set())}
+                    for k, b in self.items.items() if local or k not in self.hidden]
 
     def set_downloads(self, key, enabled):
         with self.lock:
@@ -559,11 +603,16 @@ class Projects:
                 self.active[key] -= 1
 
     def close(self):
-        self.reader.close()
+        with self.lock:
+            projects = list(self.items.values())
+        for bridge in projects:
+            if isinstance(bridge, Bridge):
+                bridge.request_close()
+        for bridge in projects:
+            bridge.close()
         if self.opencode:
             self.opencode.close()
-        for bridge in self.items.values():
-            bridge.close()
+        self.reader.close()
 
     def inbox(self, keys):
         if not isinstance(keys, list) or not keys or not all(isinstance(k, str) for k in keys):
