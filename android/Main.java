@@ -899,7 +899,7 @@ public final class Main extends Activity {
         draft.setMinHeight(dp(42));draft.setPadding(0,dp(6),dp(4),dp(6));
         draft.setText(drafts.get(draftKey()));draft.setSelection(draft.length());
         field.addView(draft,flex());
-        send=new Glyph(this,"send",19,ON,36,"发送",v->send());box(send,PRIMARY,19);
+        send=new Glyph(this,"send",ON,19,36,"发送",v->send());box(send,PRIMARY,19);
         field.addView(send,dp(36),dp(36));
         compose.addView(field,flex());composer.addView(compose);root.addView(composer);
         accessNote=label("",12,GRAY,false);accessNote.setGravity(Gravity.CENTER);gap(root,5);root.addView(accessNote);

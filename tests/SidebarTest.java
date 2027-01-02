@@ -87,6 +87,19 @@ public class SidebarTest {
         s.top.choices.getChildAt(1).performClick();settle();
         assertEquals("项目内的草稿",a.draft.getText().toString());
     }
+    @Test public void sendArrowStaysVisibleDuringAndAfterReply()throws Exception{
+        s.hide();settle();
+        JSONObject chat=new JSONObject().put("messages",new JSONArray());
+        for(boolean busy:new boolean[]{true,false}){
+            a.showChat(chat.put("busy",busy));settle();
+            Glyph arrow=(Glyph)a.send;
+            assertEquals(!busy,arrow.isEnabled());
+            assertTrue(arrow.isShown()&&arrow.getAlpha()>0);
+            assertEquals("send",arrow.kind);
+            assertEquals(a.ON,arrow.pen.getColor());
+            assertEquals(a.dp(19),arrow.size);
+        }
+    }
     @Test public void staleInboxCannotReplaceNewIndex()throws Exception{
         int old=a.inboxEpoch;
         a.invalidateIndex();
