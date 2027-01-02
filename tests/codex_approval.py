@@ -160,8 +160,20 @@ requires_openai_auth = false
         model.paused=threading.Event()
         model.release=threading.Event()
         try:
-            tid=agent.start(None,"Wait for interruption.")["id"]
+            tid=agent.start(None,"Wait for a phone stop.")["id"]
             assert model.paused.wait(10)
+            token=agent.read(tid)["stopId"]
+            first=agent.writer
+            agent.gate.stop(tid,token)
+            assert agent.released.wait(10) and first.p.poll() is not None
+            assert "stopId" not in agent.read(tid) and not agent.busy
+            model.release.set()
+            model.release=threading.Event()
+            model.paused.clear()
+            assert agent.start(tid,"Resume after the phone stop.")["id"]==tid
+            assert model.paused.wait(10)
+            assert agent.read(tid)["stopId"]!=token
+            print("PASS phone stop releases Codex and a new turn resumes in the same thread",flush=True)
             writer=agent.writer
             with patch.object(writer,"terminate",wraps=writer.terminate) as force:
                 agent.close()

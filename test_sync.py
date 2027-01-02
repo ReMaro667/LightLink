@@ -450,6 +450,63 @@ class SyncTests(unittest.TestCase):
         self.assertFalse(final["busy"])
         self.assertEqual(final["messages"][-1]["text"],"canonical")
 
+    def test_phone_stop_is_bound_to_one_turn_and_releases_after_cleanup(self):
+        key=self.keys[0]
+        b=self.projects.items[key]
+        writer=self.server.return_value
+        tid=str(uuid.uuid4())
+        b.history=Mock(return_value={"turns":[]})
+        waiting=threading.Event()
+        cleaning=threading.Event()
+        release=threading.Event()
+        self.addCleanup(release.set)
+        def cleanup():
+            cleaning.set()
+            release.wait(3)
+        def connect(stack,**kwargs):
+            stack.callback(cleanup)
+            return writer
+        self.server.side_effect=connect
+        writer.call.side_effect=[dict(thread={"id":tid},cwd=str(b.root)),dict(turn={"id":"T"}),{}]
+        def recv(deadline):
+            if not writer.send.called:
+                waiting.set()
+                b.gate.ask(tid,"执行命令","echo test")
+                raise queue.Empty
+            return dict(method="turn/completed",params=dict(threadId=tid,turn=dict(id="T",status="interrupted")))
+        writer.recv.side_effect=recv
+        b.gate.timeout=3
+        b.start(None,"test")
+        self.assertTrue(waiting.wait(1))
+        for _ in range(100):
+            if b.gate.view(tid):
+                break
+            time.sleep(.01)
+        chat=self.post("read",projectId=key,id=tid,version="")
+        self.assertIn("approval",chat)
+        stop=dict(projectId=key,id=tid,stopId=chat["stopId"])
+        for bad in (dict(projectId=self.keys[1]),dict(id="other"),dict(stopId=None),dict(stopId="expired")):
+            with self.assertRaises(Problem):
+                self.post("stop",**dict(stop,**bad))
+        self.assertTrue(self.post("stop",**stop)["ok"])
+        self.assertTrue(cleaning.wait(1))
+        pending=self.post("read",projectId=key,id=tid,version=chat["version"])
+        self.assertTrue(pending["stopping"] and pending["busy"])
+        self.assertNotIn("approval",pending)
+        with self.assertRaises(Problem):
+            self.post("stop",**stop)
+        writer.send.assert_called_once_with(dict(id="shutdown",method="turn/interrupt",
+                                                 params=dict(threadId=tid,turnId="T")))
+        release.set()
+        self.assertTrue(b.released.wait(2))
+        self.assertFalse(b.gate.cancelled or b.closing.is_set())
+        self.assertNotIn("stopId",self.post("read",projectId=key,id=tid))
+        b.gate.begin_turn(tid)
+        with self.assertRaises(Problem):
+            self.post("stop",**stop)
+        self.assertFalse(b.gate.stopping)
+        b.gate.end_turn()
+
     def test_exit_interrupts_only_owned_turn_and_waits_for_release(self):
         b=self.projects.items[self.keys[0]]
         writer=self.server.return_value

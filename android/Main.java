@@ -75,7 +75,9 @@ public final class Main extends Activity {
     volatile int generation;
     String tid="", screen="", version="";
     boolean fastSync;
-    TextView info,badge,banner,deviceName,headline;
+    TextView info,badge,banner,deviceName,headline,stop;
+    String stopId="";
+    boolean stopping;
     View send,newChat;
     final Map<String,JSONObject> projects=new LinkedHashMap<>();
     String project="", machine="我的电脑", title="";
@@ -118,6 +120,7 @@ public final class Main extends Activity {
     void pop(String s){Toast.makeText(this,s,Toast.LENGTH_LONG).show();}
     void reset(String name){
         clearReview();questionCard=null;composer=null;dictationTarget=null;deciding=false;
+        stopId="";stopping=false;
         generation++; screen=name; version=""; polling=false;loaded=false;busy=false;
         rendered.clear();transcript.clear();disclosures.clear();
         ui.removeCallbacks(refresh); ui.removeCallbacks(ping);stopCam(); preview=null;
@@ -168,7 +171,16 @@ public final class Main extends Activity {
         review.setVisibility(View.GONE);root.addView(review);
         headline=single(title,13,GRAY,false);headline.setGravity(Gravity.CENTER);
         headline.setPadding(0,dp(13),0,dp(10));root.addView(headline);
-        info=label("",13,GRAY,false);info.setGravity(Gravity.CENTER);root.addView(info);
+        LinearLayout status=row(true);status.setGravity(Gravity.END|Gravity.CENTER_VERTICAL);
+        info=label("",13,GRAY,false);info.setGravity(Gravity.CENTER);status.addView(info,flex());
+        stop=label("停止",14,WARN,true);stop.setGravity(Gravity.CENTER);
+        GradientDrawable square=new GradientDrawable();
+        square.setColor(WARN);square.setCornerRadius(dp(2));square.setSize(dp(11),dp(11));
+        stop.setCompoundDrawablesRelativeWithIntrinsicBounds(square,null,null,null);
+        stop.setCompoundDrawablePadding(dp(7));stop.setPadding(dp(14),0,dp(14),0);
+        box(stop,ALERT,22);stop.setContentDescription("停止当前回复");
+        stop.setOnClickListener(v->stopTurn());stop.setVisibility(View.GONE);
+        status.addView(stop,-2,dp(44));root.addView(status);
         scroll=new ScrollView(this);body=row(false);scroll.addView(body);
         FrameLayout viewport=new FrameLayout(this);
         viewport.addView(scroll,new FrameLayout.LayoutParams(-1,-1));
@@ -603,7 +615,7 @@ public final class Main extends Activity {
         String other=waitingProject();
         boolean here=pendingReview!=null;
         review.setVisibility(online()&&(here||!other.isEmpty())?View.VISIBLE:View.GONE);
-        enable(review,!deciding&&!sending);
+        enable(review,!deciding&&!sending&&!stopping);
         if(here)review.setText(deciding?"正在提交审批…":"待审批 · "+pendingReview.optString("kind")+"    查看");
         else if(!other.isEmpty())review.setText("待审批 · "+projects.get(other).optString("name")+"    前往");
     }
@@ -693,10 +705,10 @@ public final class Main extends Activity {
     }
     void submitReview(JSONObject request,String decision,JSONArray answers){
         boolean question=answers!=null;
-        if(deciding||sending||!online()||!projects.containsKey(project)||!tid.equals(request.optString("threadId")))return;
+        if(deciding||sending||stopping||!online()||!projects.containsKey(project)||!tid.equals(request.optString("threadId")))return;
         if(question?(questionCard==null||questionCard.request!=request):(request!=pendingReview||!canReview()))return;
         if(question)info.setText("正在发送回答…");
-        deciding=true;closeSheet();paintReview();
+        deciding=true;closeSheet();paintStatus();
         Link server=link;String key=project,id=tid;int g=generation;
         net.execute(()->{
             String failure="";
@@ -740,6 +752,9 @@ public final class Main extends Activity {
             boolean uncertain=drafts.pending(draftKey())!=null&&!sending;
             receiptNote.setVisibility(uncertain&&known?View.VISIBLE:View.GONE);
             if(uncertain)receiptNote.setText(awaitingReceipt?"正在核对发送结果，消息不会自动重发":"未能确认送达，请先检查会话，避免重复发送");
+            boolean canStop=busy&&known&&loaded&&!stopId.isEmpty();
+            stop.setVisibility(canStop?View.VISIBLE:View.GONE);
+            enable(stop,canStop&&online()&&!stopping&&!sending&&!deciding);
             enable(send,online()&&known&&questionCard==null&&!deciding&&!sending&&!attachments.reading&&!busy&&!awaitingReceipt&&(tid.isEmpty()||loaded));
         }else{
             body.removeAllViews();gap(body,45);
@@ -1081,6 +1096,9 @@ public final class Main extends Activity {
     }
     void showChat(JSONObject result)throws Exception{
         List<ChatRows.Row> lines=ChatRows.group(transcript.apply(result));busy=result.optBoolean("busy");
+        String active=busy?result.optString("stopId",""):"";
+        stopping=!active.isEmpty()&&(result.optBoolean("stopping")||stopping&&active.equals(stopId));
+        stopId=active;
         JSONObject approval=result.optJSONObject("approval");
         updateQuestion(result.optJSONObject("question"));
         if(approval==null||!tid.equals(approval.optString("threadId"))||approval.optString("id").isEmpty()){
@@ -1089,7 +1107,7 @@ public final class Main extends Activity {
             clearReview();pendingReview=approval;
         }
         String err=result.optString("error","");
-        info.setText(!err.isEmpty()?err:pendingReview!=null?"等待你的决定":questionCard!=null?(deciding?"正在发送回答…":""):busy?assistantName(project)+" 正在回复…":"");
+        info.setText(stopping?"正在停止…":!err.isEmpty()?err:pendingReview!=null?"等待你的决定":questionCard!=null?(deciding?"正在发送回答…":""):busy?assistantName(project)+" 正在回复…":"");
         if(!loaded&&err.isEmpty())rememberThread();
         loaded=true;paintStatus();
         boolean bottom=rendered.isEmpty()||body.getHeight()-scroll.getHeight()-scroll.getScrollY()<dp(80);
@@ -1150,6 +1168,29 @@ public final class Main extends Activity {
     int refreshDelay(){
         return fastSync&&busy?900:2000;
     }
+    void stopTurn(){
+        if(!busy||stopId.isEmpty()||stopping||deciding||sending||!online()||!projects.containsKey(project))return;
+        String key=project,id=tid,turn=stopId;
+        Link server=link;int g=generation;
+        stopping=true;info.setText("正在停止…");paintStatus();
+        net.execute(()->{
+            String failure="";
+            try{
+                JSONObject data=new JSONObject().put("projectId",key).put("id",id).put("stopId",turn);
+                if(!server.post("stop",data).getBoolean("ok"))failure="未能确认停止，请核对会话";
+            }catch(Link.Rejected e){failure=e.getMessage();}
+            catch(Exception e){failure="未能确认停止，请核对会话";}
+            String problem=failure;
+            ui.post(()->{
+                if(g!=generation||server!=link||!turn.equals(stopId))return;
+                if(!problem.isEmpty()){
+                    stopping=false;info.setText(problem);pop(problem);
+                }
+                // Only a fresh chat snapshot can confirm that the writer has exited.
+                version="";paintStatus();refresh();
+            });
+        });
+    }
     void send(){
         String content=draft.getText().toString().trim();
         List<JSONObject> files=new ArrayList<>(drafts.files(draftKey()));
@@ -1205,7 +1246,7 @@ public final class Main extends Activity {
         // Discard any read started before a delayed acknowledgement arrived.
         generation++;polling=false;
         String keep=drafts.delivered(draftKey(),computers.active().draftKey(project,next),draft.getText().toString());
-        sending=false;awaitingReceipt=false;busy=true;
+        sending=false;awaitingReceipt=false;busy=true;stopId="";stopping=false;
         draft.setText(keep);draft.setSelection(draft.length());draft.setEnabled(true);
         if(tid.isEmpty()){title="新对话";body.removeAllViews();}
         tid=next;rememberThread();version="";info.setText("已发送，等待回复…");

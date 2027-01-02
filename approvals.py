@@ -21,6 +21,37 @@ class Gate:
         self.lock = threading.Lock()
         self.pending = None
         self.cancelled = False
+        self.thread = self.stop_id = None
+        self.stopping = False
+
+    def begin_turn(self, tid):
+        # This gate belongs to one pairing and project. A session can be reused
+        # for many turns, so its ID alone must never authorize an interruption.
+        with self.lock:
+            self.thread = tid
+            self.stop_id = secrets.token_urlsafe(18)
+            self.stopping = False
+
+    def control(self, tid):
+        with self.lock:
+            if self.cancelled or not self.stop_id or self.thread != tid:
+                return {}
+            return {"stopId":self.stop_id, "stopping":self.stopping}
+
+    def stop(self, tid, stop_id):
+        with self.lock:
+            if (self.cancelled or not self.stop_id or self.thread != tid
+                    or self.stop_id != stop_id or self.stopping):
+                raise Problem(409, "本轮已结束或正在停止，请刷新会话")
+            self.stopping = True
+            self._dismiss()
+        return {"ok":True}
+
+    def end_turn(self):
+        with self.lock:
+            self._dismiss()
+            self.thread = self.stop_id = None
+            self.stopping = False
 
     @property
     def writable(self):
@@ -35,15 +66,14 @@ class Gate:
         return Gate(writable, follows_codex=self.follows_codex)
 
     def cancel(self):
-        self.dismiss(revoke=True)
-
-    def dismiss(self, revoke=False):
         with self.lock:
-            if revoke:
-                self.cancelled = True
-            if self.pending:
-                self.pending["event"].set()
-                self.pending = None
+            self.cancelled = True
+            self._dismiss()
+
+    def _dismiss(self):
+        if self.pending:
+            self.pending["event"].set()
+            self.pending = None
 
     def view(self, tid=None):
         with self.lock:
@@ -76,7 +106,7 @@ class Gate:
             log.warning("操作内容过长或含异常控制字符，已拒绝")
             return False
         with self.lock:
-            if self.cancelled or self.pending:
+            if self.cancelled or self.stopping or self.pending:
                 return False
             request = {"event":threading.Event(), "approved":False, "end":time.monotonic()+self.timeout,
                        "info":{"id":secrets.token_urlsafe(24), "threadId":tid, "kind":kind,
@@ -88,7 +118,7 @@ class Gate:
         with self.lock:
             if self.pending is request:
                 self.pending = None
-            approved = request["approved"] and not self.cancelled
+            approved = request["approved"] and not self.cancelled and not self.stopping
         log.info("手机审批 · %s", "仅允许这次" if approved else "拒绝或已失效")
         return approved
 

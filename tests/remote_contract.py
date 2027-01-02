@@ -122,6 +122,7 @@ def run(tmp, stack, setup_path=None):
     item.questions[q.key]=q
     item.writer=Mock()
     item.busy=tid
+    item.gate.begin_turn(tid)
     item.preview=Mock()
     item.preview.items.return_value=[dict(role="codex",text="ok")]
     stack.callback(host.projects.close)
@@ -154,6 +155,8 @@ def run(tmp, stack, setup_path=None):
     item.start.assert_called_with(None,"mobile relay test")
     assert answered==[True],answered
     item.writer.send.assert_called_once_with(dict(id=19,result=dict(answers={"pick":{"answers":["blue"]}})))
+    assert item.gate.stopping
+    item.gate.end_turn()
     item.busy=None
     print("PASS one-shot approval over relay")
     old=host.relay

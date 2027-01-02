@@ -174,7 +174,7 @@ class Relay(threading.Thread):
                         raise Problem(403,"配对密钥仅用于连接电脑")
                     result = self.host.claim(self,invitation)
                 else:
-                    if route not in ("/status","/inbox","/list","/read","/send","/approval","/answer",
+                    if route not in ("/status","/inbox","/list","/read","/send","/stop","/approval","/answer",
                                      "/upload","/files","/download") or not isinstance(data,dict):
                         raise Problem(400,"请求无效")
                     if route == "/send" and "requestId" not in data:

@@ -181,7 +181,7 @@ class Window:
             tab.config(anchor="w",font=self.font(15,True),pady=u(11),compound="left",text="  "+title)
             tab.pack(fill="x",padx=u(14),pady=u(4))
             self.tabs.append(tab)
-        self.text(sidebar,"共享项目    ·    v0.19",12,MUTED).pack(side="bottom",anchor="w",padx=u(23),pady=u(21))
+        self.text(sidebar,"共享项目    ·    v0.20",12,MUTED).pack(side="bottom",anchor="w",padx=u(23),pady=u(21))
         self.body=tk.Frame(root,bg=WHITE)
         self.body.pack(fill="both",expand=True)
         footer = tk.Frame(self.body,bg=WHITE)

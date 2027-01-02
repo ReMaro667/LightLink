@@ -223,12 +223,14 @@ class OpenCode:
         busy = self.busy == tid or self.active(self.api("/session/status"), tid)
         messages = self.api("/session/"+tid+"/message", limit=100)
         error = self.errors.get(tid, "")
-        if not busy and messages and messages[-1]["info"].get("error"):
+        if not busy and not error and messages and messages[-1]["info"].get("error"):
             error = "OpenCode 回复失败，请检查电脑端的模型和登录状态"
         result = {"messages":transcript(messages, self.root, self.images), "busy":busy, "error":error}
         with self.lock:
+            if busy and self.busy == tid:
+                result.update(self.gate.control(tid))
             card = self.question
-            if card and card.tid == tid == self.busy and card.valid() and card.gate is self.gate:
+            if card and card.tid == tid == self.busy and card.valid() and card.gate is self.gate and not self.gate.stopping:
                 result["question"] = card.public()
         return result
 
@@ -290,9 +292,11 @@ class OpenCode:
                 payload["parts"] = [dict(type="text",text=text), *pictures]
             self.errors.pop(tid, None)
             self.busy = tid
+            gate.begin_turn(tid)
             try:
                 threading.Thread(target=self._finish, args=(tid,payload,gate), daemon=True).start()
             except RuntimeError:
+                gate.end_turn()
                 self.busy = None
                 raise Problem(503, "无法启动 OpenCode 回复")
             return {"id":tid}
@@ -311,7 +315,7 @@ class OpenCode:
             return True
         pending = self._questions(tid)
         with self.lock:
-            if stopped.is_set() or self.busy!=tid or self.question is not previous:
+            if stopped.is_set() or gate.stopping or self.busy!=tid or self.question is not previous:
                 return True
             if previous and previous.request in pending:
                 self.question = None
@@ -327,7 +331,7 @@ class OpenCode:
         with self.lock:
             card = self.question
             if (not card or card.key!=data.get("questionId") or card.tid!=data.get("id")
-                    or self.busy!=card.tid or card.gate is not self.gate or not card.valid()):
+                    or self.busy!=card.tid or card.gate is not self.gate or self.gate.stopping or not card.valid()):
                 raise Problem(409,"提问已失效或已回答，请刷新会话")
             values = card.decode(data.get("answers"))
             if card.request not in self._questions(card.tid) or not card.valid():
@@ -361,8 +365,8 @@ class OpenCode:
         # Permission requests belong to the OpenCode server, not its entire session database.
         while not stopped.wait(.45):
             try:
-                if gate.cancelled:
-                    self.api("/session/"+tid+"/abort",{},timeout=5)
+                if gate.cancelled or gate.stopping:
+                    self._abort(tid, stopped)
                     return
                 if self._poll_question(tid,gate,stopped) or not gate.writable:
                     continue
@@ -374,7 +378,9 @@ class OpenCode:
                     if not re.fullmatch(r"per_[A-Za-z0-9_-]{1,128}",key):
                         continue
                     approved = self._permission(tid,request,gate)
-                    if stopped.is_set():
+                    if stopped.is_set() or gate.stopping:
+                        if gate.stopping:
+                            self._abort(tid, stopped)
                         return
                     answer = "once" if approved and not gate.cancelled else "reject"
                     self.api("/permission/"+key+"/reply",{"reply":answer},timeout=5)
@@ -382,7 +388,7 @@ class OpenCode:
                 if not stopped.is_set():
                     self.errors[tid] = "OpenCode 提问或审批同步失败，已请求停止本轮"
                     try:
-                        self.api("/session/"+tid+"/abort",{},timeout=5)
+                        self._abort(tid, stopped)
                     except Problem:
                         # Do not let a stalled service hold the project for the
                         # full 30-minute message timeout. Never resend the prompt.
@@ -390,10 +396,18 @@ class OpenCode:
                             if not stopped.is_set():
                                 stopped.set()
                                 self.question = None
-                                gate.dismiss()
+                                gate.end_turn()
                                 self.busy = None
                                 self.errors[tid] = "OpenCode 未响应，停止未确认，请先核对会话再重试"
                 return
+
+    def _abort(self, tid, stopped):
+        # OpenCode aborts by session, not turn. Keep the next turn from
+        # starting between the ownership check and the abort response.
+        with self.lock:
+            if not stopped.is_set() and self.busy == tid:
+                if self.api("/session/"+tid+"/abort",{},timeout=5) is not True:
+                    raise Problem(502, "OpenCode 未确认停止")
 
     def _finish(self, tid, payload, gate):
         stopped = threading.Event()
@@ -410,8 +424,10 @@ class OpenCode:
             with self.lock:
                 if not stopped.is_set():
                     stopped.set()
+                    if gate.stopping:
+                        error = "已停止本轮回复"
                     if error:
                         self.errors.setdefault(tid,error)
-                    gate.dismiss()
+                    gate.end_turn()
                     self.question = None
                     self.busy = None

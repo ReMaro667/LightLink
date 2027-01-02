@@ -153,10 +153,10 @@ final class QuestionCard extends LinearLayout {
             ((GradientDrawable)number.getBackground()).setStroke(1,app.LINE);
             row.getChildAt(2).setVisibility(chosen?VISIBLE:INVISIBLE);
         }
-        app.enable(submit,answers[page]!=null&&!app.deciding&&app.online());
+        app.enable(submit,answers[page]!=null&&!app.deciding&&!app.stopping&&app.online());
     }
     void advance(boolean skip){
-        if(app.questionCard!=this||app.deciding||!app.online()||(!skip&&answers[page]==null))return;
+        if(app.questionCard!=this||app.deciding||app.stopping||!app.online()||(!skip&&answers[page]==null))return;
         if(skip){answers[page]=null;selected.get(page).clear();notes[page]=null;}
         app.hideInput();
         if(page+1<answers.length){page++;render();return;}

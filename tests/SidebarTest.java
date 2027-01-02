@@ -94,11 +94,44 @@ public class SidebarTest {
             a.showChat(chat.put("busy",busy));settle();
             Glyph arrow=(Glyph)a.send;
             assertEquals(!busy,arrow.isEnabled());
+            assertFalse(a.stop.isShown());
             assertTrue(arrow.isShown()&&arrow.getAlpha()>0);
             assertEquals("send",arrow.kind);
             assertEquals(a.ON,arrow.pen.getColor());
             assertEquals(a.dp(19),arrow.size);
         }
+    }
+    @Test @Config(qualifiers="w320dp-h568dp-night-mdpi")
+    public void stopTargetsOneTurnAndKeepsDraftUntilReleased()throws Exception{
+        s.hide();settle();
+        JSONObject chat=phoneQuestion().put("stopId","only-this-turn");
+        a.showChat(chat);settle();
+        assertTrue(a.stop.isShown()&&a.stop.isEnabled()&&a.stop.getWidth()>40);
+        assertTrue(a.questionCard.isShown());
+        a.state=Main.Connection.OFFLINE;a.paintStatus();
+        assertFalse(a.stop.isEnabled());
+        a.state=Main.Connection.ONLINE;a.paintStatus();
+        // Capture outgoing work without opening a connection.
+        java.util.List<Runnable> sent=new java.util.ArrayList<>();
+        a.net.shutdownNow();
+        a.net=new java.util.concurrent.ScheduledThreadPoolExecutor(1){
+            public void execute(Runnable job){sent.add(job);}
+        };
+        a.stop.performClick();a.stopTurn();settle();
+        assertEquals(1,sent.size());assertTrue(a.stopping);
+        assertFalse(a.stop.isEnabled());assertFalse(a.send.isEnabled());
+        assertEquals("正在停止…",a.info.getText().toString());
+        a.showChat(chat);assertFalse(a.stop.isEnabled());
+        chat.remove("question");
+        a.showChat(chat.put("stopping",true));settle();
+        assertTrue(a.composer.isShown());assertFalse(a.send.isEnabled());
+        a.showChat(new JSONObject().put("messages",new JSONArray()).put("busy",false));settle();
+        assertFalse(a.stop.isShown());assertTrue(a.send.isEnabled());
+        assertEquals("原来的草稿",a.draft.getText().toString());
+        a.showChat(chat.put("stopping",false).put("stopId","next"));settle();
+        assertTrue(a.stop.isEnabled());assertFalse(a.send.isEnabled());
+        a.openChat("b","1","切换项目");settle();
+        assertFalse(a.stop.isShown());assertEquals("",a.stopId);
     }
     @Test public void staleInboxCannotReplaceNewIndex()throws Exception{
         int old=a.inboxEpoch;

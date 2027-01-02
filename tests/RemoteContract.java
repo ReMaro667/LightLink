@@ -139,6 +139,12 @@ public class RemoteContract {
         try{link.post("answer",reply);throw new AssertionError("mobile reply replay");}
         catch(Link.Rejected error){check(error.status==409,"stale mobile question");}
         System.out.println("PASS mobile question relay and replay rejection");
+        JSONObject stop=new JSONObject().put("projectId",key).put("id",tid).put("stopId",chat.getString("stopId"));
+        check(link.post("stop",stop).getBoolean("ok"),"stop active turn");
+        try{link.post("stop",stop);throw new AssertionError("stop replay");}
+        catch(Link.Rejected error){check(error.status==409,"stale stop");}
+        check(link.post("read",new JSONObject().put("projectId",key).put("id",tid)).getBoolean("stopping"),"stopping");
+        System.out.println("PASS remote stop and replay rejection");
         link.endpoint=old;
         Field probe=Link.class.getDeclaredField("probeAt");
         probe.setAccessible(true);

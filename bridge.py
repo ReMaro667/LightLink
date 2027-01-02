@@ -219,10 +219,13 @@ class Bridge:
             raise Problem(400, "无效会话")
         with self.lock:
             pending = self.busy == tid
+            control = self.gate.control(tid) if pending else {}
             error = self.errors.get(tid, "")
             card = next((q for q in self.questions.values() if q.tid==tid and q.valid() and not q.sent),None)
+            if control.get("stopping"):
+                card = None
             items = self.preview.items(card) if pending and self.preview else None
-        result = {"busy": pending, "error": error}
+        result = {"busy": pending, "error": error, **control}
         if items is None:
             thread = self.history(tid)
             if card and (not thread["turns"] or thread["turns"][-1]["id"]!=card.turn):
@@ -236,7 +239,8 @@ class Bridge:
         with self.lock:
             key = data.get("questionId")
             card = self.questions.get(key) if isinstance(key,str) else None
-            if not card or card.tid!=data.get("id") or card.sent or not card.valid() or card.gate is not self.gate:
+            if (not card or card.tid!=data.get("id") or card.sent or not card.valid()
+                    or card.gate is not self.gate or self.gate.stopping):
                 raise Problem(409,"提问已失效或已回答，请刷新会话")
             if card.gate.view(card.tid):
                 raise Problem(409,"请先处理当前会话的操作审批，再回答问题")
@@ -309,6 +313,7 @@ class Bridge:
                 self.errors.pop(tid, None)
                 self.busy = tid
                 self.writer = writer
+                gate.begin_turn(tid)
                 self.questions = {k:q for k,q in self.questions.items() if q.tid!=tid and q.valid()}
                 self.preview = TurnPreview(tid, turn["id"], history, prompt)
                 if pictures:
@@ -317,7 +322,7 @@ class Bridge:
                 def handle(event):
                     if event["method"]=="item/tool/requestUserInput":
                         p = event.get("params") or {}
-                        if p.get("threadId")==tid and p.get("turnId")==turn["id"] and not gate.cancelled:
+                        if p.get("threadId")==tid and p.get("turnId")==turn["id"] and not gate.cancelled and not gate.stopping:
                             try:
                                 q = Question(tid,turn["id"],gate,p.get("itemId"),p.get("questions"),event["id"])
                             except ValueError:
@@ -333,15 +338,16 @@ class Bridge:
                                  daemon=True).start()
                 return {"id": tid}
             except Exception:
-                self.release_writer(stack)
+                self.release_writer(stack, gate)
                 raise
 
-    def release_writer(self, stack):
+    def release_writer(self, stack, gate):
         # Keep the project busy until the owner of the session lock has exited.
         try:
             stack.close()
         finally:
             with self.lock:
+                gate.end_turn()
                 self._write_server = self.writer = None
                 self.busy = self.preview = None
                 self.released.set()
@@ -352,7 +358,7 @@ class Bridge:
             deadline = time.monotonic()+1800
             interrupting = False
             while True:
-                if self.closing.is_set() and not interrupting:
+                if (self.closing.is_set() or gate.stopping) and not interrupting:
                     # Keep one reader for both the reply and turn/completed.
                     interrupting = True
                     writer.send(dict(id="shutdown", method="turn/interrupt",
@@ -392,7 +398,9 @@ class Bridge:
                         changes[params["itemId"]] = params.get("changes",[])
                 if (event.get("method") == "turn/completed" and turn.get("id") == turn_id
                         and params.get("threadId",tid) == tid):
-                    if turn.get("status") != "completed":
+                    if gate.stopping and turn.get("status") == "interrupted":
+                        error = "已停止本轮回复"
+                    elif turn.get("status") != "completed":
                         error = "本轮未完成，请在电脑上查看详情"
                     break
                 if event.get("method") in ("item/started","item/agentMessage/delta","item/completed"):
@@ -415,12 +423,12 @@ class Bridge:
             with self.lock:
                 self.writer = None
                 for key,q in list(self.questions.items()):
-                    if q.turn==turn_id and (error or q.rpc is not None or q.sent or not q.valid()):
+                    if q.turn==turn_id and (gate.stopping or error or q.rpc is not None or q.sent or not q.valid()):
                         self.questions.pop(key)
                         q.resolve(False)
                 if error:
                     self.errors[tid] = error
-            self.release_writer(stack)
+            self.release_writer(stack, gate)
             if self.closing.is_set():
                 log.info("轻连已关闭本轮 Codex 写入进程")
             elif error:
@@ -968,10 +976,14 @@ class SecureHost(ThreadingHTTPServer):
                         self.old_phone_warned = True
             key = data.get("projectId", self.default)
             receipts = self.receipts
-            if route == "/approval":
+            if route in ("/approval", "/stop"):
                 with self.projects.lock:
                     project = self.projects.items.get(key) if isinstance(key,str) else None
-                    if not project or key in self.projects.hidden or not project.gate.can_review:
+                    if not project or key in self.projects.hidden:
+                        raise Problem(403, "该项目已停止共享")
+                    if route == "/stop":
+                        return project.gate.stop(data.get("id"),data.get("stopId"))
+                    if not project.gate.can_review:
                         raise Problem(403, "此项目未开放审批")
                     if not project.root.is_dir() or project.root.resolve()!=project.root:
                         raise Problem(409, "项目位置已更改")

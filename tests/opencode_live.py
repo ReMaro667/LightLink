@@ -137,6 +137,22 @@ def check(base, model):
         from image_fixture import check_picture
         check_picture(adapter,model)
 
+        tid=adapter.start(None,"fixture-question")["id"]
+        end=time.monotonic()+15
+        while adapter.busy and not adapter.question and time.monotonic()<end:
+            time.sleep(.1)
+        current=adapter.read(tid)
+        assert current.get("question") and current.get("stopId"),current
+        adapter.gate.stop(tid,current["stopId"])
+        end=time.monotonic()+10
+        while adapter.busy and time.monotonic()<end:
+            time.sleep(.1)
+        result=adapter.read(tid)
+        assert not result["busy"] and "question" not in result and "stopId" not in result,result
+        assert adapter.start(tid,"test-fifth")["id"]==tid
+        wait_for(tid,"OK-fifth")
+        print("PASS phone stop interrupts OpenCode question and releases the session",flush=True)
+
         for writable,values in [(False,[1,[0,1],"Green"]),(True,[None,None,None])]:
             adapter.gate=Gate(writable, timeout=20)
             tid=adapter.start(None,"fixture-question")["id"]
