@@ -19,6 +19,7 @@ final class QuestionCard extends LinearLayout {
     int page;
     boolean collapsed;
     TextView submit;
+    Glyph stop;
     EditText custom;
     QuestionCard(Main a,JSONObject request){
         super(a);app=a;this.request=request;questions=request.optJSONArray("questions");
@@ -61,13 +62,16 @@ final class QuestionCard extends LinearLayout {
         String name=collapsed?"待回答 · 点此展开":"问题";
         if(answers.length>1)name+="   "+(page+1)+" / "+answers.length;
         head.addView(app.label(name,14,app.GRAY,false),app.flex());
+        // The question card replaces the chat input while a question is open.
+        stop=app.stopButton();
         if(collapsed){
             head.setOnClickListener(v->fold(false));
             head.addView(new Glyph(app,"chevron",app.GRAY,17,40,null,null),d(40),d(44));
-            addView(head);return;
+            head.addView(stop,d(36),d(36));addView(head);paint();return;
         }
         if(page>0)head.addView(action("上一题",false,v->{if(!app.deciding){page--;render();}}));
         head.addView(new Glyph(app,"close",app.GRAY,18,44,"收起问题",v->fold(true)),d(44),d(44));
+        head.addView(stop,d(36),d(36));
         addView(head);
         JSONObject q=questions.optJSONObject(page);
         boolean multiple=q.optBoolean("multiple");
@@ -144,6 +148,7 @@ final class QuestionCard extends LinearLayout {
         paint();
     }
     void paint(){
+        app.paintStop(stop);
         if(collapsed)return;
         for(int i=0;i<rows.size();i++){
             LinearLayout row=rows.get(i);

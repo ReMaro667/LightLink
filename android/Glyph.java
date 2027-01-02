@@ -51,6 +51,10 @@ final class Glyph extends View {
             path.lineTo(10,-7);path.lineTo(1,2);path.close();c.drawPath(path,pen);break;
         case "plus": line(c,-7,0,7,0);line(c,0,-7,0,7);break;
         case "send": line(c,0,8,0,-7);line(c,-6,-1,0,-7);line(c,0,-7,6,-1);break;
+        case "stop":
+            pen.setStyle(Paint.Style.FILL);
+            rect(c,-8,-8,8,8,2);
+            pen.setStyle(Paint.Style.STROKE);break;
         case "close": line(c,-6,-6,6,6);line(c,-6,6,6,-6);break;
         case "check": line(c,-8,0,-2,6);line(c,-2,6,8,-6);break;
         case "chevron": line(c,-6,-3,0,3);line(c,0,3,6,-3);break;

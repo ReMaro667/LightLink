@@ -87,27 +87,41 @@ public class SidebarTest {
         s.top.choices.getChildAt(1).performClick();settle();
         assertEquals("项目内的草稿",a.draft.getText().toString());
     }
-    @Test public void sendArrowStaysVisibleDuringAndAfterReply()throws Exception{
+    @Test public void stopReplacesSendInPlaceUntilReplyEnds()throws Exception{
         s.hide();settle();
         JSONObject chat=new JSONObject().put("messages",new JSONArray());
-        for(boolean busy:new boolean[]{true,false}){
-            a.showChat(chat.put("busy",busy));settle();
-            Glyph arrow=(Glyph)a.send;
-            assertEquals(!busy,arrow.isEnabled());
-            assertFalse(a.stop.isShown());
-            assertTrue(arrow.isShown()&&arrow.getAlpha()>0);
-            assertEquals("send",arrow.kind);
-            assertEquals(a.ON,arrow.pen.getColor());
-            assertEquals(a.dp(19),arrow.size);
-        }
+        a.showChat(chat);settle();
+        Glyph arrow=(Glyph)a.send;
+        assertTrue(arrow.isShown()&&arrow.isEnabled());assertFalse(a.stop.isShown());
+        int[] before=new int[2],during=new int[2],after=new int[2];
+        arrow.getLocationOnScreen(before);
+        int width=a.draft.getWidth();
+        a.showChat(chat.put("busy",true));settle();
+        assertFalse(arrow.isShown());assertTrue(a.stop.isShown());
+        assertFalse(a.stop.isEnabled());
+        a.showChat(chat.put("stopId","current"));settle();
+        assertEquals("stop",((Glyph)a.stop).kind);
+        assertEquals("停止当前回复",a.stop.getContentDescription());
+        assertTrue(a.stop.isEnabled());assertFalse(arrow.isEnabled());
+        a.stop.getLocationOnScreen(during);
+        assertArrayEquals(before,during);assertEquals(width,a.draft.getWidth());
+        assertEquals(a.dp(36),a.stop.getWidth());
+        a.showChat(chat.put("stopping",true));settle();
+        assertTrue(a.stop.isShown());assertFalse(a.stop.isEnabled());assertFalse(arrow.isShown());
+        a.showChat(chat.put("busy",false));settle();
+        arrow.getLocationOnScreen(after);
+        assertArrayEquals(before,after);assertFalse(a.stop.isShown());
+        assertTrue(arrow.isShown()&&arrow.isEnabled()&&arrow.getAlpha()>0);
+        assertEquals("send",arrow.kind);
+        assertEquals(a.ON,arrow.pen.getColor());
+        assertEquals(a.dp(19),arrow.size);
     }
     @Test @Config(qualifiers="w320dp-h568dp-night-mdpi")
     public void stopTargetsOneTurnAndKeepsDraftUntilReleased()throws Exception{
         s.hide();settle();
-        JSONObject chat=phoneQuestion().put("stopId","only-this-turn");
+        JSONObject chat=new JSONObject().put("messages",new JSONArray()).put("busy",true).put("stopId","only-this-turn");
         a.showChat(chat);settle();
-        assertTrue(a.stop.isShown()&&a.stop.isEnabled()&&a.stop.getWidth()>40);
-        assertTrue(a.questionCard.isShown());
+        assertTrue(a.stop.isShown()&&a.stop.isEnabled());assertFalse(a.send.isShown());
         a.state=Main.Connection.OFFLINE;a.paintStatus();
         assertFalse(a.stop.isEnabled());
         a.state=Main.Connection.ONLINE;a.paintStatus();
@@ -122,7 +136,6 @@ public class SidebarTest {
         assertFalse(a.stop.isEnabled());assertFalse(a.send.isEnabled());
         assertEquals("正在停止…",a.info.getText().toString());
         a.showChat(chat);assertFalse(a.stop.isEnabled());
-        chat.remove("question");
         a.showChat(chat.put("stopping",true));settle();
         assertTrue(a.composer.isShown());assertFalse(a.send.isEnabled());
         a.showChat(new JSONObject().put("messages",new JSONArray()).put("busy",false));settle();
@@ -132,6 +145,22 @@ public class SidebarTest {
         assertTrue(a.stop.isEnabled());assertFalse(a.send.isEnabled());
         a.openChat("b","1","切换项目");settle();
         assertFalse(a.stop.isShown());assertEquals("",a.stopId);
+    }
+    @Test @Config(qualifiers="w320dp-h568dp-night-mdpi")
+    public void questionCardKeepsOneStopButtonWhenInputIsHidden()throws Exception{
+        s.hide();settle();
+        JSONObject chat=phoneQuestion().put("stopId","active");
+        a.showChat(chat);settle();
+        QuestionCard card=a.questionCard;
+        assertFalse(a.stop.isShown());assertFalse(a.send.isShown());
+        assertTrue(card.stop.isShown()&&card.stop.isEnabled());
+        card.fold(true);settle();
+        assertTrue(card.stop.isShown()&&card.stop.isEnabled());
+        a.showChat(chat.put("stopping",true));settle();
+        assertFalse(card.stop.isEnabled());
+        chat.remove("question");
+        a.showChat(chat);settle();
+        assertTrue(a.stop.isShown());assertFalse(a.stop.isEnabled());assertFalse(a.send.isShown());
     }
     @Test public void staleInboxCannotReplaceNewIndex()throws Exception{
         int old=a.inboxEpoch;

@@ -75,10 +75,10 @@ public final class Main extends Activity {
     volatile int generation;
     String tid="", screen="", version="";
     boolean fastSync;
-    TextView info,badge,banner,deviceName,headline,stop;
+    TextView info,badge,banner,deviceName,headline;
     String stopId="";
     boolean stopping;
-    View send,newChat;
+    View send,stop,newChat;
     final Map<String,JSONObject> projects=new LinkedHashMap<>();
     String project="", machine="我的电脑", title="";
     enum Connection { CHECKING, ONLINE, OFFLINE, EXPIRED, UPDATE }
@@ -171,16 +171,7 @@ public final class Main extends Activity {
         review.setVisibility(View.GONE);root.addView(review);
         headline=single(title,13,GRAY,false);headline.setGravity(Gravity.CENTER);
         headline.setPadding(0,dp(13),0,dp(10));root.addView(headline);
-        LinearLayout status=row(true);status.setGravity(Gravity.END|Gravity.CENTER_VERTICAL);
-        info=label("",13,GRAY,false);info.setGravity(Gravity.CENTER);status.addView(info,flex());
-        stop=label("停止",14,WARN,true);stop.setGravity(Gravity.CENTER);
-        GradientDrawable square=new GradientDrawable();
-        square.setColor(WARN);square.setCornerRadius(dp(2));square.setSize(dp(11),dp(11));
-        stop.setCompoundDrawablesRelativeWithIntrinsicBounds(square,null,null,null);
-        stop.setCompoundDrawablePadding(dp(7));stop.setPadding(dp(14),0,dp(14),0);
-        box(stop,ALERT,22);stop.setContentDescription("停止当前回复");
-        stop.setOnClickListener(v->stopTurn());stop.setVisibility(View.GONE);
-        status.addView(stop,-2,dp(44));root.addView(status);
+        info=label("",13,GRAY,false);info.setGravity(Gravity.CENTER);root.addView(info);
         scroll=new ScrollView(this);body=row(false);scroll.addView(body);
         FrameLayout viewport=new FrameLayout(this);
         viewport.addView(scroll,new FrameLayout.LayoutParams(-1,-1));
@@ -298,7 +289,7 @@ public final class Main extends Activity {
         state=Connection.CHECKING;
         resumeProject=resumeThread=resumeTitle=resumeFilter="";
         draft=null;scroll=null;body=null;
-        send=newChat=null;receiptNote=jump=badge=banner=deviceName=headline=info=null;
+        send=stop=newChat=null;receiptNote=jump=badge=banner=deviceName=headline=info=null;
     }
     void activate()throws Exception{
         ComputerBook.Entry entry=computers.active();
@@ -752,9 +743,8 @@ public final class Main extends Activity {
             boolean uncertain=drafts.pending(draftKey())!=null&&!sending;
             receiptNote.setVisibility(uncertain&&known?View.VISIBLE:View.GONE);
             if(uncertain)receiptNote.setText(awaitingReceipt?"正在核对发送结果，消息不会自动重发":"未能确认送达，请先检查会话，避免重复发送");
-            boolean canStop=busy&&known&&loaded&&!stopId.isEmpty();
-            stop.setVisibility(canStop?View.VISIBLE:View.GONE);
-            enable(stop,canStop&&online()&&!stopping&&!sending&&!deciding);
+            send.setVisibility(busy?View.GONE:View.VISIBLE);
+            paintStop(stop);
             enable(send,online()&&known&&questionCard==null&&!deciding&&!sending&&!attachments.reading&&!busy&&!awaitingReceipt&&(tid.isEmpty()||loaded));
         }else{
             body.removeAllViews();gap(body,45);
@@ -925,8 +915,11 @@ public final class Main extends Activity {
         draft.setMinHeight(dp(42));draft.setPadding(0,dp(6),dp(4),dp(6));
         draft.setText(drafts.get(draftKey()));draft.setSelection(draft.length());
         field.addView(draft,flex());
+        FrameLayout actionSlot=new FrameLayout(this);
         send=new Glyph(this,"send",ON,19,36,"发送",v->send());box(send,PRIMARY,19);
-        field.addView(send,dp(36),dp(36));
+        stop=stopButton();
+        actionSlot.addView(send,-1,-1);actionSlot.addView(stop,-1,-1);
+        field.addView(actionSlot,dp(36),dp(36));
         compose.addView(field,flex());composer.addView(compose);root.addView(composer);
         accessNote=label("",12,GRAY,false);accessNote.setGravity(Gravity.CENTER);gap(root,5);root.addView(accessNote);
         if(id.isEmpty()){
@@ -1167,6 +1160,15 @@ public final class Main extends Activity {
     }
     int refreshDelay(){
         return fastSync&&busy?900:2000;
+    }
+    Glyph stopButton(){
+        Glyph button=new Glyph(this,"stop",ON,20,36,"停止当前回复",v->stopTurn());
+        box(button,0xffc4322b,18);
+        return button;
+    }
+    void paintStop(View button){
+        button.setVisibility(busy?View.VISIBLE:View.GONE);
+        enable(button,busy&&loaded&&!stopId.isEmpty()&&online()&&projects.containsKey(project)&&!stopping&&!sending&&!deciding);
     }
     void stopTurn(){
         if(!busy||stopId.isEmpty()||stopping||deciding||sending||!online()||!projects.containsKey(project))return;
