@@ -13,9 +13,13 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .idea/
+.openidea/
 .vscode/
 .env
 .env.*
+
+# Phone uploads created by attachments.py (16 hexadecimal digits)
+/LightLink-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/
 
 # Build outputs, credentials and local logs
 *.exe
